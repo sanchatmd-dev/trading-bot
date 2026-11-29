@@ -1,0 +1,56 @@
+name: Systemd masked forms probe
+on:
+  push:
+    paths:
+      - test/systemd-masked-forms-probe.test.js
+      - .github/workflows/systemd-masked-probe.yml
+  pull_request:
+    paths:
+      - test/systemd-masked-forms-probe.test.js
+      - .github/workflows/systemd-masked-probe.yml
+permissions:
+  contents: read
+jobs:
+  systemd-mask-probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Start a lingering user manager
+        run: |
+          sudo apt-get update && sudo apt-get install -y dbus-user-session
+          sudo loginctl enable-linger "$USER"
+          uid=$(id -u)
+          for i in $(seq 1 60); do [ -S "/run/user/$uid/systemd/private" ] && [ -S "/run/user/$uid/bus" ] && break; sleep 1; done
+          test -S "/run/user/$uid/systemd/private"
+          test -S "/run/user/$uid/bus"
+      - name: Probe the masked unit forms
+        env:
+          SYSTEMD_MASK_PROBE: '1'
+        run: |
+          export XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
+          node --test test/systemd-masked-forms-probe.test.js
+      - name: Publish the sanitized probe summary
+        if: always()
+        run: |
+          f="$RUNNER_TEMP/systemd-mask-probe.txt"
+          set -- MASK_MAJORS:16 MASK_STATUS:60 MASK_DIAG:200 MASK_ORDER_S:220 MASK_ORDER_X:200 MASK_ORDER_C:140 MASK_FORMS_M:160 MASK_FORMS_Z:160 MASK_M:220 MASK_MD:140 MASK_Z:220 MASK_ZD:140 MASK_H:160 MASK_PARSE_M:240 MASK_PARSE_Z:240
+          if [ ! -f "$f" ] || [ "$(wc -l < "$f")" -ne "$#" ]; then
+            echo "::error title=SYSTEMD_MASK_PROBE ubuntu-24.04::no sanitized summary"
+            exit 1
+          fi
+          n=0
+          for kc in "$@"; do
+            n=$((n + 1)); k="${kc%%:*}"; c="${kc##*:}"
+            line=$(sed -n "${n}p" "$f")
+            if printf '%s\n' "$line" | grep -qE "^${k}=[A-Za-z0-9_.,:/<>-]{1,${c}}\$"; then
+              echo "::notice title=SYSTEMD_MASK_PROBE ubuntu-24.04 ${k}::${line}"
+            else
+              echo "::error title=SYSTEMD_MASK_PROBE ubuntu-24.04::bad ${k} line"
+              exit 1
+            fi
+          done
