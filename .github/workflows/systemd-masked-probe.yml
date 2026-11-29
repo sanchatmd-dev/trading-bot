@@ -34,8 +34,12 @@ jobs:
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
           node --test test/systemd-masked-forms-probe.test.js
-      - name: Publish the sanitized probe summary
+      # GitHub keeps at most 10 notice annotations per step, so the 15 lines are published in two steps.
+      - name: Publish the sanitized probe summary (lines 1 to 8)
         if: always()
+        env:
+          PUBLISH_FROM: '1'
+          PUBLISH_TO: '8'
         run: |
           f="$RUNNER_TEMP/systemd-mask-probe.txt"
           set -- MASK_MAJORS:16 MASK_STATUS:60 MASK_DIAG:200 MASK_ORDER_S:220 MASK_ORDER_X:200 MASK_ORDER_C:140 MASK_FORMS_M:160 MASK_FORMS_Z:160 MASK_M:220 MASK_MD:140 MASK_Z:220 MASK_ZD:140 MASK_H:160 MASK_PARSE_M:240 MASK_PARSE_Z:240
@@ -48,7 +52,30 @@ jobs:
             n=$((n + 1)); k="${kc%%:*}"; c="${kc##*:}"
             line=$(sed -n "${n}p" "$f")
             if printf '%s\n' "$line" | grep -qE "^${k}=[A-Za-z0-9_.,:/<>-]{1,${c}}\$"; then
-              echo "::notice title=SYSTEMD_MASK_PROBE ubuntu-24.04 ${k}::${line}"
+              if [ "$n" -ge "$PUBLISH_FROM" ] && [ "$n" -le "$PUBLISH_TO" ]; then echo "::notice title=SYSTEMD_MASK_PROBE ubuntu-24.04 ${k}::${line}"; fi
+            else
+              echo "::error title=SYSTEMD_MASK_PROBE ubuntu-24.04::bad ${k} line"
+              exit 1
+            fi
+          done
+      - name: Publish the sanitized probe summary (lines 9 to 15)
+        if: always()
+        env:
+          PUBLISH_FROM: '9'
+          PUBLISH_TO: '15'
+        run: |
+          f="$RUNNER_TEMP/systemd-mask-probe.txt"
+          set -- MASK_MAJORS:16 MASK_STATUS:60 MASK_DIAG:200 MASK_ORDER_S:220 MASK_ORDER_X:200 MASK_ORDER_C:140 MASK_FORMS_M:160 MASK_FORMS_Z:160 MASK_M:220 MASK_MD:140 MASK_Z:220 MASK_ZD:140 MASK_H:160 MASK_PARSE_M:240 MASK_PARSE_Z:240
+          if [ ! -f "$f" ] || [ "$(wc -l < "$f")" -ne "$#" ]; then
+            echo "::error title=SYSTEMD_MASK_PROBE ubuntu-24.04::no sanitized summary"
+            exit 1
+          fi
+          n=0
+          for kc in "$@"; do
+            n=$((n + 1)); k="${kc%%:*}"; c="${kc##*:}"
+            line=$(sed -n "${n}p" "$f")
+            if printf '%s\n' "$line" | grep -qE "^${k}=[A-Za-z0-9_.,:/<>-]{1,${c}}\$"; then
+              if [ "$n" -ge "$PUBLISH_FROM" ] && [ "$n" -le "$PUBLISH_TO" ]; then echo "::notice title=SYSTEMD_MASK_PROBE ubuntu-24.04 ${k}::${line}"; fi
             else
               echo "::error title=SYSTEMD_MASK_PROBE ubuntu-24.04::bad ${k} line"
               exit 1
