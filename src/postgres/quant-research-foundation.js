@@ -9,7 +9,8 @@ import {planIngestionRange} from '../quant-research/ingestion-range.js';
 import {validateBackfillState} from '../quant-research/foundation-contract.js';
 import {buildProfile,authorizeProfileV2Stop} from './quant-profile.js';
 import {assertQuantStorageOwner} from './quant-storage-retention.js';
-import {canReleaseQuantIo,QUANT_IO_DIAGNOSTIC_REASONS} from './quant-io-runtime.js';
+import {canReleaseQuantIo,QUANT_IO_DIAGNOSTIC_REASONS,QUANT_IO_TERMINAL_STAGES,QUANT_IO_CLEANUP_STATES,
+ QUANT_IO_CLEANUP_CAUSES,QUANT_IO_DIAGNOSTIC_MAX_MS} from './quant-io-runtime.js';
 import {sanitizeProfileChildDiagnostic} from '../quant-research/profile-child-diagnostic.js';
 import {validateBar} from './pine-bridge-market.js';
 import {resolveHistoricalPreflight} from '../quant-research/preflight-resolver.js';
@@ -38,6 +39,13 @@ export function capturePreflightRunChunkForTest(worker){
 export const QUANT_PROFILE_TERMINAL_LOG_REASONS=Object.freeze([...QUANT_IO_DIAGNOSTIC_REASONS,'PROFILE_STOP_REQUESTED',
  'PROFILE_COMPUTE_DEADLINE','QUANT_PROFILE_POLICY_MISMATCH','QUANT_IO_LAUNCH_CONFIGURATION_REQUIRED','PROFILE_DEADLINE_NEAR',
  'PROFILE_V2_DISABLED','QUANT_IO_LAUNCH_UNCERTAIN','PROFILE_ENROLLMENT_DENIED','PROFILE_ENROLLMENT_TICKET_INVALID']);
+
+/** F0 `runError` allowlist of the PROFILE V2 terminal log: the code of the error that ended the run loop. Every listed
+ * reason except the two that are not error codes, plus the two lease-loss codes. Any other code is logged as OTHER.
+ */
+export const QUANT_PROFILE_RUN_ERRORS=Object.freeze([
+ ...QUANT_PROFILE_TERMINAL_LOG_REASONS.filter(code=>code!=='COMPLETE'&&code!=='UNKNOWN'),
+ 'QUANT_IO_LEASE_LOST','FOUNDATION_LEASE_LOST']);
 
 /** Smallest PG_POOL_SIZE of a worker with health recovery, for every job kind. The recovery probe runs through
  * db.pool.query, so it needs a connection outside the scheduler transaction that called health. Peak demand of a running
@@ -355,12 +363,30 @@ export class QuantResearchFoundationWorker extends QuantResearchWorker {
  async runProfileV2(job,{signal,emergency,beforeTerminal}){
   const foundation=job.foundation,operationId='op-'+foundation.lease_token;
   const started=performance.now();let logged=false,terminalDiagnostic=null,childDiagnostic=null;
-  const log=diagnostic=>{
+  // `thrown` is {error} when the run loop threw: the record then also carries `runError`, while `reason` keeps its meaning.
+  const log=(diagnostic,thrown=null)=>{
    if(logged)return;
    const proof=['MEASURED_FINAL_SETTLED','UNKNOWN_FINAL_CHARGED','NO_START_PROVEN','UNCONFIRMED'].includes(diagnostic?.proof)?diagnostic.proof:'UNCONFIRMED';
    const reason=QUANT_PROFILE_TERMINAL_LOG_REASONS.includes(diagnostic?.reason)?diagnostic.reason:'UNKNOWN';
    const record={jobId:foundation.job_id,proof,reason:reason==='COMPLETE'&&proof!=='MEASURED_FINAL_SETTLED'?'UNKNOWN':reason};
    for(const field of ['drainMs','elapsedMs','barrierMs'])if(Number.isSafeInteger(diagnostic?.[field])&&diagnostic[field]>=0)record[field]=diagnostic[field];
+   // F0 additive fields. Closed enums, booleans and bounded integers only; each value passes its own allowlist.
+   if(thrown)record.runError=QUANT_PROFILE_RUN_ERRORS.includes(thrown.error?.code)?thrown.error.code:'OTHER';
+   if(terminalDiagnostic){
+    const terminalReason=QUANT_IO_DIAGNOSTIC_REASONS.includes(terminalDiagnostic.reason)?terminalDiagnostic.reason:'UNKNOWN';
+    record.terminalReason=terminalReason==='COMPLETE'&&proof!=='MEASURED_FINAL_SETTLED'?'UNKNOWN':terminalReason;
+    if(QUANT_IO_TERMINAL_STAGES.includes(terminalDiagnostic.terminalStage))record.terminalStage=terminalDiagnostic.terminalStage;
+    const source=terminalDiagnostic.stop,stop={};
+    if(source&&typeof source==='object'){
+     for(const field of ['launcherClosed','startRegistered','pendingStartsExcluded','physicalStopped'])
+      if(typeof source[field]==='boolean')stop[field]=source[field];
+     if(QUANT_IO_CLEANUP_STATES.includes(source.cleanup))stop.cleanup=source.cleanup;
+     if(QUANT_IO_CLEANUP_CAUSES.includes(source.cleanupCause))stop.cleanupCause=source.cleanupCause;
+     for(const field of ['stopMs','cleanupMs'])
+      if(Number.isSafeInteger(source[field])&&source[field]>=0&&source[field]<=QUANT_IO_DIAGNOSTIC_MAX_MS)stop[field]=source[field];
+     if(Object.keys(stop).length)record.stop=stop;
+    }
+   }
    if(childDiagnostic)record.childDiagnostic=sanitizeProfileChildDiagnostic(childDiagnostic);
    logged=true;try{this.terminalLog(JSON.stringify(record));}catch{}
   };
@@ -381,7 +407,7 @@ export class QuantResearchFoundationWorker extends QuantResearchWorker {
    return answer;
   }catch(error){
    log({...terminalDiagnostic,proof:error.terminal?.proof??terminalDiagnostic?.proof,reason:error.code,
-    elapsedMs:Math.max(0,Math.round(performance.now()-started))});
+    elapsedMs:Math.max(0,Math.round(performance.now()-started))},{error});
    throw error;
   }finally{
    // W2 can throw before its terminal removes this entry. Physical stop proof remains durable.

@@ -26,6 +26,18 @@ const SWAP_TOTAL_ZERO=/^SwapTotal:[ \t]+0 kB$/m;
 const BOUND_FIELDS=['unitName','group','pid','procStartTicks','cgroupInode','deviceId','deviceInode','invocationId'];
 const SEAM_NAMES=['spawn','command','readFile','stat','lstat','unlink','stopUnit','clock','sleep',
   'syncDirectory','realpath','statfs'];
+/** F0 terminal diagnostic enums. Closed lists: the worker log and the I/O runtime check every value against them, so
+ * a path, pid, unit name or free text can never reach the record. The launcher enters PRECHECK through POST_EXIT;
+ * the I/O runtime adds NO_HANDLE, SETTLE, FALLBACK and DONE.
+ */
+export const QUANT_IO_TERMINAL_STAGES=Object.freeze(['NO_HANDLE','PRECHECK','PRE_FREEZE','FREEZE','BARRIER','DRAIN',
+  'QUIESCENCE','SNAPSHOT','COMMIT','STOP','CLEANUP','POST_EXIT','SETTLE','FALLBACK','DONE']);
+export const QUANT_IO_CLEANUP_STATES=Object.freeze(['DONE','NOT_RUN','FAILED']);
+export const QUANT_IO_CLEANUP_CAUSES=Object.freeze(['NONE','NO_IDENTITY','LSTAT_FAILED','SCRATCH_MISMATCH',
+  'UNLINK_FAILED','RELEASE_LOCKED','RELEASE_FAILED']);
+export const QUANT_IO_DIAGNOSTIC_MAX_MS=600000;
+const boundedMs=value=>Number.isFinite(value)?Math.min(QUANT_IO_DIAGNOSTIC_MAX_MS,Math.max(0,Math.round(value))):0;
+const CLEANUP_OK=Object.freeze({ok:true,cause:'NONE'});
 // Terminal readback failures never throw past terminate(); they select the unknown-final fallback.
 // `diagnostic` is fallback evidence only (integers, booleans, enums). It is never digested or stored.
 const terminalFail=(reason,diagnostic)=>Object.assign(fail('QUANT_IO_TELEMETRY_UNAVAILABLE'),{reason},
@@ -222,7 +234,8 @@ async function readMaxSectorsKb({io,approved}){
  * Returns the frozen measurement or throws with a reason. The unit stays frozen; the caller stops it.
  */
 async function frozenReadback(ctx,{bound,commit,budgetMs}){
-  const {io,approved,unitName,terminalDrainMs,storageRoot}=ctx;
+  const {io,approved,unitName,terminalDrainMs,storageRoot,enter}=ctx;
+  enter('PRECHECK');
   const started=io.clock(),deadline=started+budgetMs+terminalDrainMs;
   const live=ctx.state();
   if(!Number.isSafeInteger(budgetMs)||budgetMs<1000||budgetMs>10000)throw terminalFail('INVALID_BUDGET');
@@ -233,6 +246,7 @@ async function frozenReadback(ctx,{bound,commit,budgetMs}){
   // margin with a terminal policy (also for drain 0), else TAIL_MARGIN_MS for a drained launch and 0 for the FTR-1 flow.
   if(ctx.runtimeMs-(started-ctx.spawnedAt)<=budgetMs+terminalDrainMs+ctx.tailMs)
     throw terminalFail('RUNTIME_LIMIT_NEAR');
+  enter('PRE_FREEZE');
   const rates={readBytesPerSecond:approved.evaluator.readBytesPerSecond,
     writeBytesPerSecond:approved.evaluator.writeBytesPerSecond};
   const maxSectorsKb=await readMaxSectorsKb(ctx);
@@ -257,6 +271,7 @@ async function frozenReadback(ctx,{bound,commit,budgetMs}){
   // RD-4: a stop requested during the pre-freeze steps must never start a freeze. It applies to a drained launch and to
   // every policy-bound launcher, drain 0 included; a raw FTR-1 launcher (no policy, no drain) keeps its old flow.
   if((terminalDrainMs>0||ctx.policyBound)&&ctx.stopRequested())throw terminalFail('STOP_REQUESTED');
+  enter('FREEZE');
   const freezeStarted=io.clock();
   const freezeCommand=await io.command('systemctl',['--user','freeze',unitName],FREEZE_BUDGET_MS);
   if(freezeCommand.code!==0)throw terminalFail('FREEZE_FAILED');
@@ -287,11 +302,13 @@ async function frozenReadback(ctx,{bound,commit,budgetMs}){
       const drainEnd=Math.min(frozenAt+terminalDrainMs,deadline);
       // FTR-1c commit barrier: force the running journal commit so late child-owned metadata is exposed now.
       if(ctx.stopRequested())throw drainFail('STOP_REQUESTED');
+      enter('BARRIER');
       const barrierStartedAt=io.clock();
       const barrier=await commitBarrier(io,storageRoot,rootIdentity);
       if(barrier==='FAILED')throw drainFail('COMMIT_BARRIER_FAILED');
       if(barrier==='TIMEOUT')throw drainFail('COMMIT_BARRIER_TIMEOUT');
       barrierDoneAt=io.clock();barrierMs=Math.round(barrierDoneAt-barrierStartedAt);
+      enter('DRAIN');
       // The loop below checks stopRequested first, so a stop that arrived during the barrier ends the drain now.
       const readText=async(file,invalid)=>{
         try{return await io.readFile(file,'utf8');}
@@ -316,7 +333,7 @@ async function frozenReadback(ctx,{bound,commit,budgetMs}){
       }
       drainMs=Math.round(io.clock()-frozenAt);
     }
-    stage='QUIESCENCE';
+    stage='QUIESCENCE';enter('QUIESCENCE');
     const quiescenceStart=io.clock(),quiescenceEnd=Math.min(deadline,quiescenceStart+budgetMs);
     const plan=quiescenceWindowMs({maxSectorsKb,rates,budgetMs:Math.max(0,quiescenceEnd-quiescenceStart)});
     if(plan.overBudget)throw terminalFail('WINDOW_OVER_BUDGET');
@@ -361,6 +378,7 @@ async function frozenReadback(ctx,{bound,commit,budgetMs}){
       }
       await io.sleep(Math.max(1,Math.ceil(waitUntilMs-io.clock())));
     }
+    enter('SNAPSHOT');
     const after=await snapshot();
     if(canonical(before.identity)!==canonical(after.identity)||canonical(before.device)!==canonical(after.device)||
       !sameBoundSnapshot(after.merged,bound))throw terminalFail('IDENTITY_CHANGED');
@@ -377,6 +395,7 @@ async function frozenReadback(ctx,{bound,commit,budgetMs}){
       // Not digested. Drained flow only, so the drain-off evidence keeps its exact key set.
       ...(terminalDrainMs>0?{barrierMs,requiredDrainMs}:{})});
     // Frozen counters must be durable before the unit is killed. Failure means fallback.
+    enter('COMMIT');
     if(commit){try{await commit(frozenSample,readbackEvidence);}catch{throw terminalFail('COMMIT_FAILED');}}
     return {frozenSample,readbackEvidence,group:after.identity.group};
   }catch(error){
@@ -507,18 +526,32 @@ export function createIoRuntimeLauncher(options={}){
       let startRegistered=false,readyState=false;
       let previousSample=null;
       let cleanupDone=false,readinessIdentity=null;
+      // F0: last readback stage this handle entered. One tracker per handle, set by terminate and by frozenReadback (through
+      // ctx.enter). stopUnitOnce reports its own stage (STOP, or CLEANUP once the unit is physically stopped) in the proof, so
+      // a stop() that races a readback never shows a readback stage. Diagnostic only.
+      let terminalStage=null;
+      const enter=name=>{terminalStage=name;};
+      /** Never throws. Resolves {ok,cause}; cause is a closed enum (QUANT_IO_CLEANUP_CAUSES), never a message or path. */
       const cleanupReadiness=async()=>{
-        if(!readiness||cleanupDone)return true;
+        if(!readiness||cleanupDone)return CLEANUP_OK;
+        let cause='LSTAT_FAILED';
         try{
           let current;
           try{current=await host.lstat(readiness.filename);}catch(error){if(error.code!=='ENOENT')throw error;}
+          cause='NO_IDENTITY';
           if(!readinessIdentity)throw fail('QUANT_IO_READINESS_CLEANUP_FAILED');
+          cause='SCRATCH_MISMATCH';
           inspectIoRuntimeScratch(current,readinessIdentity);
+          cause='UNLINK_FAILED';
           await host.unlink(readiness.filename);
+          cause='RELEASE_FAILED';
           await readiness.reservation.release();
           cleanupDone=true;
-          return true;
-        }catch{return false;}
+          return CLEANUP_OK;
+        }catch(error){
+          return Object.freeze({ok:false,cause:cause==='RELEASE_FAILED'&&error?.code==='STORAGE_LOCKED'?
+            'RELEASE_LOCKED':cause});
+        }
       };
       const closure=new Promise(resolve=>{
         child.on('error',()=>{});
@@ -631,7 +664,8 @@ export function createIoRuntimeLauncher(options={}){
       const stopUnitOnce=()=>{
         if(stopPromise)return stopPromise;
         stopPromise=(async()=>{
-          const deadline=Date.now()+3000;
+          const stopStartedAt=Date.now();
+          const deadline=stopStartedAt+3000;
           while(!closed&&Date.now()<deadline){
             const state=await host.command('systemctl',['--user','show',unitName,
               '--property=LoadState,ActiveState,MainPID,ControlGroup,InvocationID'],1000);
@@ -646,10 +680,19 @@ export function createIoRuntimeLauncher(options={}){
           clearTimeout(closeTimer);
           const pending=await host.command('systemctl',['--user','list-jobs','--no-legend','--no-pager'],2000);
           const stopped=startRegistered&&unitStopped===true&&closed&&pending.code===0&&!pending.output.includes(unitName);
-          const cleaned=stopped?await cleanupReadiness():false;
+          const stopMs=boundedMs(Date.now()-stopStartedAt);
+          // F0: physicalStopped is the physical stop alone; unitStopped (the trusted stop proof) still needs the cleanup.
+          let cleanup='NOT_RUN',cleanupCause='NONE',cleanupMs=0;
+          if(stopped){
+            const cleanupStartedAt=Date.now();
+            const result=await cleanupReadiness();
+            cleanupMs=boundedMs(Date.now()-cleanupStartedAt);
+            cleanup=result.ok?'DONE':'FAILED';cleanupCause=result.cause;
+          }
           return Object.freeze({unitName,launcherClosed:closed,startRegistered,
             pendingStartsExcluded:closed&&pending.code===0&&!pending.output.includes(unitName),
-            unitStopped:stopped&&cleaned,launcherCode:closeCode});
+            unitStopped:stopped&&cleanup==='DONE',physicalStopped:stopped,cleanup,cleanupCause,stopMs,cleanupMs,
+            stage:stopped?'CLEANUP':'STOP',launcherCode:closeCode});
         })();
         return stopPromise;
       };
@@ -700,22 +743,31 @@ export function createIoRuntimeLauncher(options={}){
         terminate({bound=null,commit=null,budgetMs=TERMINAL_BUDGET_MS}={}){
           if(terminatePromise)return terminatePromise;
           terminatePromise=(async()=>{
-            let measurement=null,reason=null,diagnostic=null;
-            if(stopPromise)reason='ALREADY_STOPPING';
-            else if(commit!==null&&typeof commit!=='function')reason='INVALID_COMMIT';
+            let measurement=null,reason=null,diagnostic=null,failedAt=null;
+            const alreadyStopping=stopPromise!==null;
+            if(alreadyStopping)reason='ALREADY_STOPPING';
+            else if(commit!==null&&typeof commit!=='function'){enter('PRECHECK');reason='INVALID_COMMIT';}
             else try{
               measurement=await frozenReadback({io:host,approved,unitName,spawnedAt,runtimeMs,terminalDrainMs,tailMs,storageRoot,
                 policyBound:terminal!==null,state:()=>({closed,ready:readyState,unexpectedOutput}),stopRequested:()=>stopRequested,
-                liveIdentity,last:()=>previousSample},{bound,commit,budgetMs});
+                liveIdentity,last:()=>previousSample,enter},{bound,commit,budgetMs});
             }catch(error){reason=failureReason(error);diagnostic=failureDiagnostic(error);}
+            // F0: the stage the readback had reached when it ended (the stop proof keeps its own stage).
+            if(reason!==null)failedAt=terminalStage;
             const stopProof=await stopUnitOnce();
             let postExit=null;
-            if(measurement&&stopProof.unitStopped===true)
+            if(measurement&&stopProof.unitStopped===true){
+              enter('POST_EXIT');
               postExit=await readPostExit({io:host,approved},measurement.frozenSample,measurement.group);
+            }
             const measured=measurement!==null&&POST_EXIT_MEASURED.includes(postExit);
             if(!measured&&reason===null)
               reason=measurement===null?'UNKNOWN':stopProof.unitStopped!==true?'STOP_UNCONFIRMED':'POST_EXIT_'+postExit;
-            return Object.freeze({stopProof,measured,postExit,
+            // F0 terminal stage: where the terminal stopped being measured. A stop proof that is not trusted (physical
+            // stop or readiness cleanup failed) outranks a readback failure, because it leaves the proof UNCONFIRMED.
+            // Otherwise a readback failure keeps the stage it failed in; a measured run ends in POST_EXIT.
+            const stage=alreadyStopping||stopProof.unitStopped!==true?stopProof.stage:failedAt??terminalStage;
+            return Object.freeze({stopProof,measured,postExit,stage,
               ...(measurement?{frozenSample:measurement.frozenSample,
                 readbackEvidence:measurement.readbackEvidence}:{}),
               ...(measured?{}:{reason}),...(!measured&&diagnostic?{diagnostic}:{})});

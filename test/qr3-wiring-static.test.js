@@ -87,7 +87,8 @@ test('accepted code is unchanged: the finalizer and the store at 0d51ed3, the S3
     'src/comparison/evaluation-record.js':'60c3b66e90b31000bdb92ad578acf38fa767b42724bc34b4528ea3a59a7ba9b7',
     'src/postgres/quant-fixed-eval.js':'ff479352f609aff4618a041016d9943eb3c5448250c742bf29a5e933f66842c4',
     'src/postgres/quant-fixed-eval-worker.js':'5c6360482e8368b2198e15fb8bab795f9fc0b6b591bae9ec4c39a29c7554518f',
-    'src/postgres/quant-research-foundation.js':'4b904690731b929b06aac386fdd6cfd6c026cf72a77c0da6500f5c79c361edcb',
+    // F0 terminal-log change (2026-12-04, SB672, SB686): quant-research-foundation.js LF bytes 4b904690731b... to b4d13d3c3a5e...
+    'src/postgres/quant-research-foundation.js':'b4d13d3c3a5e8e9d3ceada4b29200e47380aa58e687722ee9cb5a2ff5ec9fdc8',
     'src/quant-research/fixed-eval-contract.js':'5cb0978f0555e0f8cad824a162b87905d140ad4ed95e585d4b3b6f385487ac76',
     'src/postgres/quant-fixed-eval-engine.js':'9ead56bbaea0d0e510342601cc0c6cf45f1ff74472d1896b8f0fd54926cb4672',
     'src/postgres/quant-comparison.sql':'0d02aae7f04751027c0b45528a4b6770e3f0dfceca4867f67cc5988a2aa26a8b',

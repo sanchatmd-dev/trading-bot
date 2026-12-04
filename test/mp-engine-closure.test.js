@@ -35,18 +35,22 @@ const RUNTIME_ROOTS = ['src/postgres/quant-research-main.js', 'src/quant-researc
  * and the driver stop, records no replay event for a transient error; finalizer header comments corrected; no manifest entry added). Old to new: foundation
  * 6ac7670086b2... to 904395187c44...; ingestion 7f6b48aa53ba... to 7410459bbd43...; pf2_engine 43340272423e... to 6090066f27c1...; fixed_eval af986ecbad35... to
  * 39c390dec437...; mp-combined 2e31e235a289... to b6deab3ba036.... Unchanged: legacy a6be760ef6c7..., pf2_evaluator 3fb2d465215e..., trace 833e4c1e8eda...,
- * mp-package-trace d2c4f358af62.... */
+ * mp-package-trace d2c4f358af62....
+ * F0 terminal-log change (2026-12-04, SB672, SB686; src/postgres/quant-research-foundation.js, src/postgres/quant-io-runtime.js and
+ * src/quant-research/io-runtime-launcher.js change). Old to new: foundation 904395187c44... to 1e5ce6f6a70a...; ingestion 7410459bbd43... to d3fea737fae1...;
+ * pf2_engine 6090066f27c1... to 18d841ee8f79...; fixed_eval 39c390dec437... to e66a31e56ad0...; mp-combined b6deab3ba036... to 66cc3b673b62....
+ * Unchanged: legacy a6be760ef6c7..., pf2_evaluator 3fb2d465215e..., trace 833e4c1e8eda..., mp-package-trace d2c4f358af62.... */
 const BASE_HASHES = Object.freeze({
   legacy: 'a6be760ef6c72a8f8739ac43382de3d0e69fd4070697ddafd9bca012607f97f9',
-  foundation: '904395187c44a0933d2cf51639fb41070d3e73e8702da1f9c4389e83066f8a6f',
-  ingestion: '7410459bbd439c7ae0b40f078b15871ae42365d1ff1b4f2839cbae07f73ce666',
-  pf2_engine: '6090066f27c1901842adf7a30f7c2f79faa14f4f461c93488807aa9d7635276e',
+  foundation: '1e5ce6f6a70acbe1e888c646a1dbfa6c6a3eb1704ab85c681aa971348024cd7e',
+  ingestion: 'd3fea737fae122652399d940b446f621b4634beeeb90c5d975325b8f8773d8db',
+  pf2_engine: '18d841ee8f791e031c35b8d124de7fb7ee7c0eb9ae0e5e10b724bc7dfef6aa91',
   pf2_evaluator: '3fb2d465215ea2473aaa5d5e458d18fcd526aea239348063a3372e661d630ada',
-  fixed_eval: '39c390dec437100cdd4e6f7e029adfd7169929a7fa8178025782904c57853994'
+  fixed_eval: 'e66a31e56ad01db9cb2b35ea9edd5cc7ab8790e169e6ff8f33f33c71baec742b'
 });
 /** L8-W: the multi-Pine combined closure pin (it rotates with the shared runtime manifest) and the two closures that must stay unchanged. */
 const OTHER_HASHES = Object.freeze({
-  mp_combined: 'b6deab3ba036d0c99e2279a805836dba92443c86e2f8a94465745a074b13043f',
+  mp_combined: '66cc3b673b62f84f80668f521e1d36ff1c5838a674c692cf7ce4f46ec9620e06',
   trace: '833e4c1e8eda2de2e63084aeec6ecbf7cad8538d8860f22f53a7b758113a6ab2',
   mp_package_trace: 'd2c4f358af62b70ea3269282711c1a5444d7b1bf7b0f218fa9d1e6192fd1c2ed'
 });

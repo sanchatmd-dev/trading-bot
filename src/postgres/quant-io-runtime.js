@@ -2,6 +2,9 @@ import {canonical,hash,fail} from '../pine-bridge/source.js';
 import path from 'node:path';
 import {reserveIoOperation,bindIoOperation,observeIoOperation,getIoStopDecision} from '../quant-research/io-budget-ledger.js';
 import {validateFoundationRequestV2} from '../quant-research/foundation-contract-v2.js';
+import {QUANT_IO_TERMINAL_STAGES,QUANT_IO_CLEANUP_STATES,QUANT_IO_CLEANUP_CAUSES,
+ QUANT_IO_DIAGNOSTIC_MAX_MS} from '../quant-research/io-runtime-launcher.js';
+export {QUANT_IO_TERMINAL_STAGES,QUANT_IO_CLEANUP_STATES,QUANT_IO_CLEANUP_CAUSES,QUANT_IO_DIAGNOSTIC_MAX_MS};
 import {terminalReadbackDigest,POST_EXIT_MEASURED,COMMIT_LOCK_TIMEOUT_MS,COMMIT_BOUND_MS} from '../quant-research/io-terminal.js';
 import {finalizeProfileEnrollmentLocked,readProfileCompletionOutcome,refreshProfileCompletionTicket,
  profileCompletionAttempt,profileCompletionVeto,recordProfileCompletionProof,prepareEnrollmentAttempt,
@@ -21,6 +24,24 @@ export const QUANT_IO_DIAGNOSTIC_REASONS=Object.freeze(['COMPLETE','STOP_REQUEST
  'WRITEBACK_PENDING','COMMIT_BARRIER_FAILED','COMMIT_BARRIER_TIMEOUT','MEMORY_STAT_INVALID','FREEZE_UNVERIFIED',
  'NOT_FROZEN','CGROUP_EMPTY','QUANT_IO_TELEMETRY_UNAVAILABLE','POST_EXIT_UNKNOWN','POST_EXIT_TAIL_OBSERVED']);
 const diagnosticReasons=new Set(QUANT_IO_DIAGNOSTIC_REASONS);
+// F0 diagnostic enums come from the launcher, the one source of the stage and cleanup lists.
+const terminalStages=new Set(QUANT_IO_TERMINAL_STAGES),cleanupStates=new Set(QUANT_IO_CLEANUP_STATES),
+ cleanupCauses=new Set(QUANT_IO_CLEANUP_CAUSES);
+const stageOf=value=>terminalStages.has(value)?value:null;
+/** F0: the stop-proof facts the terminal log may carry. Booleans, closed enums and bounded integers only; any other
+ * field of the proof (unit name, launcher code, an unknown key) is dropped, and a value outside its class is omitted.
+ */
+const stopDiagnostic=proof=>{
+  if(!proof||typeof proof!=='object')return null;
+  const stop={};
+  for(const field of ['launcherClosed','startRegistered','pendingStartsExcluded','physicalStopped'])
+   if(typeof proof[field]==='boolean')stop[field]=proof[field];
+  if(cleanupStates.has(proof.cleanup))stop.cleanup=proof.cleanup;
+  if(cleanupCauses.has(proof.cleanupCause))stop.cleanupCause=proof.cleanupCause;
+  for(const field of ['stopMs','cleanupMs'])
+   if(safe(proof[field])&&proof[field]<=QUANT_IO_DIAGNOSTIC_MAX_MS)stop[field]=proof[field];
+  return Object.keys(stop).length?Object.freeze(stop):null;
+};
 // Frozen commit age limits. The terminal tail floor is after-snapshot 1,000 + commit COMMIT_BOUND_MS 3,000 + kill
 // slack 1,000. lock_timeout limits one wait but the transaction takes four row locks in a row (singleton, job,
 // ledger, launches), so waits of just under COMMIT_LOCK_TIMEOUT_MS each could add up to 4 x 2,000. The transaction
@@ -576,7 +597,10 @@ export class QuantIoRuntime {
 
   async terminal({jobId,leaseToken,operationId,onTerminalDiagnostic=null,completion=null}){
     const id=key(jobId,operationId),handle=this.handles.get(id);
-    let digest,outcome=null,committed=null;
+    let digest,outcome=null,committed=null,launcherProof=null;
+    // F0: the stage the terminal ended in. No handle: NO_HANDLE. With a handle: the launcher stage, then SETTLE for the
+    // measured settlement, then DONE once a measured terminal completes. FALLBACK marks a fallback with no earlier stage.
+    let stage=handle?null:'NO_HANDLE';
     const started=performance.now();
     const complete=(status,proof)=>{
       if(typeof onTerminalDiagnostic==='function'){
@@ -584,8 +608,10 @@ export class QuantIoRuntime {
         const drainMs=timing?.drainMs??timing?.drain?.durationMs,barrierMs=timing?.barrierMs;
         const reason=diagnosticReasons.has(outcome?.reason)?outcome.reason:
           proof==='UNCONFIRMED'?'STOP_UNCONFIRMED':proof==='MEASURED_FINAL_SETTLED'?'COMPLETE':'UNKNOWN';
+        const stop=stopDiagnostic(launcherProof);
         try{onTerminalDiagnostic(Object.freeze({proof,reason,elapsedMs:Math.max(0,Math.round(performance.now()-started)),
-          ...(safe(drainMs)?{drainMs}:{}),...(safe(barrierMs)?{barrierMs}:{})}));}catch{}
+          ...(safe(drainMs)?{drainMs}:{}),...(safe(barrierMs)?{barrierMs}:{}),
+          ...(stage?{terminalStage:stage}:{}),...(stop?{stop}:{})}));}catch{}
       }
       return {status,proof};
     };
@@ -606,6 +632,8 @@ export class QuantIoRuntime {
         }});
         proof=outcome?.stopProof;
       }else proof=await handle.stop();
+      launcherProof=proof;
+      stage=stageOf(outcome?.stage)??stageOf(proof?.stage);
       if(!trustedStop(proof,quantIoUnitName(jobId,operationId))){
         await chargeUnconfirmed();
         return complete('STOPPING','UNCONFIRMED');
@@ -615,6 +643,7 @@ export class QuantIoRuntime {
         pendingStartsExcluded:true,unitStopped:true}));
       if(outcome?.measured===true&&committed!==null&&outcome.frozenSample&&
         committed===canonical(outcome.frozenSample)&&POST_EXIT_MEASURED.includes(outcome.postExit)){
+        stage='SETTLE';
         const settlement=await this.settleMeasured({jobId,leaseToken,operationId,handle,bound,frozen:outcome.frozenSample,
           evidence:outcome.readbackEvidence,postExit:outcome.postExit,stopDigest:digest,completion});
         if(settlement?.kind==='UNCERTAIN'){
@@ -623,9 +652,10 @@ export class QuantIoRuntime {
         }
         if(['ENROLLED','SETTLED_ONLY','DENIED'].includes(settlement?.kind)){
           this.handles.delete(id);this.emergency.delete(id);
-          if(settlement.kind==='ENROLLED')return complete('SUCCEEDED','MEASURED_FINAL_SETTLED');
+          if(settlement.kind==='ENROLLED'){stage='DONE';return complete('SUCCEEDED','MEASURED_FINAL_SETTLED');}
           if(completion)await this.scheduler.cancel(profileCompletionAttempt(completion).contract.owner_id,jobId);
           const completed=await this.scheduler.acknowledgeStopped(jobId,leaseToken);
+          stage='DONE';
           return complete(completed.status,'MEASURED_FINAL_SETTLED');
         }
       }
@@ -655,6 +685,7 @@ export class QuantIoRuntime {
       }
     }
     // Fallback: no trusted final readback. Burn allowance and quarantine job.
+    stage??='FALLBACK';
     const state=await this.ledger.read({jobId,leaseToken});
     const operation=state.operations.find(item=>item.operation_id===operationId);
     if(!operation)throw uncertain();

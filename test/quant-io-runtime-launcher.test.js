@@ -5,6 +5,7 @@ import {PassThrough} from 'node:stream';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import os from 'node:os';
+import {randomUUID} from 'node:crypto';
 import {
   inspectIoRuntimeUnit,inspectIoRuntimeDevice,inspectIoRuntimeProc,
   inspectIoRuntimeMembership,
@@ -486,7 +487,7 @@ test('drain is off by default: no drain reads, no diagnostic, same result shape 
   const host=fakeHost();
   const {result}=await terminateWith(host);
   assert.equal(result.measured,true);
-  assert.deepEqual(Object.keys(result).sort(),['frozenSample','measured','postExit','readbackEvidence','stopProof']);
+  assert.deepEqual(Object.keys(result).sort(),['frozenSample','measured','postExit','readbackEvidence','stage','stopProof']);
   const evidence=result.readbackEvidence;
   assert.equal(evidence.drainMs,0);assert.equal(evidence.drainPolls,0);assert.equal(evidence.statFreshMs,2500);
   // Only the quiescence read's own memory.stat read precedes its io.stat read; there is no poll loop.
@@ -496,11 +497,14 @@ test('drain is off by default: no drain reads, no diagnostic, same result shape 
   assert.equal(sleepCount(host.log,500),0);
   const explicit=fakeHost();
   const {result:again}=await terminateWith(explicit,{launcher:{terminalDrainMs:0}});
-  assert.deepEqual(explicit.log,host.log);assert.deepEqual(again,result);
+  // F0: stopMs and cleanupMs are wall-clock timings of the stop proof, so they are compared by class, not by value.
+  const untimed=value=>({...value,stopProof:{...value.stopProof,stopMs:0,cleanupMs:0}});
+  assert.ok(Number.isSafeInteger(again.stopProof.stopMs)&&Number.isSafeInteger(again.stopProof.cleanupMs));
+  assert.deepEqual(explicit.log,host.log);assert.deepEqual(untimed(again),untimed(result));
   // Fallback shape is unchanged too: reason only, no diagnostic.
   const dirty=fakeHost({dirty:65536});
   const {result:failed}=await terminateWith(dirty);
-  assert.deepEqual(Object.keys(failed).sort(),['measured','postExit','reason','stopProof']);
+  assert.deepEqual(Object.keys(failed).sort(),['measured','postExit','reason','stage','stopProof']);
   assert.equal(failed.reason,'WRITEBACK_PENDING');
   const malformed=fakeHost({memoryStat:'anon 1\n'});
   const {result:bad}=await terminateWith(malformed);
@@ -941,7 +945,7 @@ test('golden default-off flow: log, result keys and evidence equal the recorded 
   const measured=fakeHost();
   const {result}=await terminateWith(measured);
   assert.deepEqual(measured.log,expandGolden(GOLDEN_MEASURED));
-  assert.deepEqual(Object.keys(result).sort(),['frozenSample','measured','postExit','readbackEvidence','stopProof']);
+  assert.deepEqual(Object.keys(result).sort(),['frozenSample','measured','postExit','readbackEvidence','stage','stopProof']);
   assert.equal(result.measured,true);assert.equal(result.postExit,'REMOVED');
   // HEAD evidence keys unchanged in value; FTR-1b only adds drainMs, drainPolls and statFreshMs.
   const {drainMs,drainPolls,statFreshMs,...headEvidence}=result.readbackEvidence;
@@ -952,7 +956,7 @@ test('golden default-off flow: log, result keys and evidence equal the recorded 
   const dirty=fakeHost({dirty:65536});
   const {result:pending}=await terminateWith(dirty);
   assert.deepEqual(dirty.log,expandGolden(GOLDEN_DIRTY));
-  assert.deepEqual(Object.keys(pending).sort(),['measured','postExit','reason','stopProof']);
+  assert.deepEqual(Object.keys(pending).sort(),['measured','postExit','reason','stage','stopProof']);
   assert.equal(pending.reason,'WRITEBACK_PENDING');
   const growing=fakeHost();
   growing.afterSleep=()=>{growing.counters.write+=4096;};
@@ -1073,7 +1077,7 @@ test('malformed memory.stat during quiescence reports MEMORY_STAT_INVALID only w
   const plain=fakeHost({memoryStat:'anon 1\n'});
   const {result:legacy}=await terminateWith(plain);
   assert.equal(legacy.reason,'WRITEBACK_PENDING');assert.equal(legacy.diagnostic,undefined);
-  assert.deepEqual(Object.keys(legacy).sort(),['measured','postExit','reason','stopProof']);
+  assert.deepEqual(Object.keys(legacy).sort(),['measured','postExit','reason','stage','stopProof']);
 });
 
 // ---- FTR-1c commit barrier, host-derived drain bound and the tail margin ----
@@ -1729,4 +1733,240 @@ test('emergency stop through a policy launcher: mid-drain within one poll, mid-b
   assert.ok(barrier.now<=2000+500,'ended within barrier budget + one poll');
   assert.equal(barrier.log.filter(line=>line===memoryLine).length,0);assert.equal(stopCount(barrier.log),1);
   assert.equal(barrier.log.includes('commit'),false);
+});
+
+// ---- F0: terminal diagnostic fields on the stop proof and the terminate result (stage, physical stop, cleanup) ----
+const F0_STAGES=['NO_HANDLE','PRECHECK','PRE_FREEZE','FREEZE','BARRIER','DRAIN','QUIESCENCE','SNAPSHOT','COMMIT','STOP','CLEANUP',
+  'POST_EXIT','SETTLE','FALLBACK','DONE'];
+const F0_CAUSES=['NONE','NO_IDENTITY','LSTAT_FAILED','SCRATCH_MISMATCH','UNLINK_FAILED','RELEASE_LOCKED','RELEASE_FAILED'];
+const scratchPath=file=>file!==storageRoot&&file.startsWith(storageRoot);
+/** Spawns a drained launcher, so the readiness scratch file and its reservation exist. `lstat` answers for the scratch
+ * file only after the handle is ready: set host.scratchLstat to change it. `ready:false` leaves the scratch file unseen.
+ */
+async function spawnReadinessHandle(host,{budget=fakeBudget(host),ready=true,unlinkError=null}={}){
+  const lstat=host.seams.lstat;
+  host.seams.lstat=async file=>{
+    if(scratchPath(file)&&host.scratchLstat)return host.scratchLstat(file);
+    return lstat(file);
+  };
+  if(unlinkError)host.seams.unlink=async()=>{throw unlinkError;};
+  const launcher=createIoRuntimeLauncher({ioControls:controls,timeoutMs:70000,terminalDrainMs:20000,
+    allowUnsupportedPlatformForTests:true,seams:host.seams,storageBudget:budget});
+  const handle=(await launcher.prepare({unitName})).spawnPrepared();
+  if(ready)await handle.ready;
+  host.log.length=0;
+  return handle;
+}
+const f0Proof=async(host,options)=>{const handle=await spawnReadinessHandle(host,options);return {handle,proof:await handle.stop()};};
+const f0Integer=value=>Number.isSafeInteger(value)&&value>=0&&value<=600000;
+const f0Fields=proof=>({physicalStopped:proof.physicalStopped,unitStopped:proof.unitStopped,cleanup:proof.cleanup,
+  cleanupCause:proof.cleanupCause,stage:proof.stage});
+
+test('F0 stop proof: a clean stop reports the physical stop, DONE cleanup, cause NONE, stage CLEANUP and bounded timings',async()=>{
+  const {proof}=await f0Proof(fakeHost());
+  assert.deepEqual(f0Fields(proof),{physicalStopped:true,unitStopped:true,cleanup:'DONE',cleanupCause:'NONE',stage:'CLEANUP'});
+  assert.equal(proof.launcherClosed,true);assert.equal(proof.startRegistered,true);assert.equal(proof.pendingStartsExcluded,true);
+  assert.ok(f0Integer(proof.stopMs)&&f0Integer(proof.cleanupMs));
+  // A launcher without readiness (no storage budget) has nothing to clean: cleanup is DONE with cause NONE.
+  const plain=fakeHost();
+  const handle=createIoRuntimeLauncher({ioControls:controls,allowUnsupportedPlatformForTests:true,seams:plain.seams})
+    .spawnPrepared({unitName});
+  await handle.ready;
+  const plainProof=await handle.stop();
+  assert.deepEqual(f0Fields(plainProof),{physicalStopped:true,unitStopped:true,cleanup:'DONE',cleanupCause:'NONE',stage:'CLEANUP'});
+  assert.ok(f0Integer(plainProof.stopMs)&&f0Integer(plainProof.cleanupMs));
+});
+
+test('F0 stop proof: a unit that is not physically stopped reports NOT_RUN cleanup and stage STOP',async()=>{
+  const {proof}=await f0Proof(fakeHost({stopResult:false}));
+  assert.deepEqual(f0Fields(proof),{physicalStopped:false,unitStopped:false,cleanup:'NOT_RUN',cleanupCause:'NONE',stage:'STOP'});
+  assert.equal(proof.cleanupMs,0);assert.ok(f0Integer(proof.stopMs));
+});
+
+test('F0 cleanupCause LSTAT_FAILED: an lstat error other than ENOENT; physicalStopped stays true, unitStopped is false',async()=>{
+  const host=fakeHost();
+  const handle=await spawnReadinessHandle(host);
+  host.scratchLstat=()=>{throw Object.assign(new Error('EIO /private/scratch'),{code:'EIO'});};
+  const proof=await handle.stop();
+  assert.deepEqual(f0Fields(proof),{physicalStopped:true,unitStopped:false,cleanup:'FAILED',cleanupCause:'LSTAT_FAILED',stage:'CLEANUP'});
+  assert.equal(host.log.some(line=>line.startsWith('unlink')),false);assert.equal(host.log.includes('release'),false);
+});
+
+test('F0 cleanupCause NO_IDENTITY: the scratch file was never identified, so nothing is removed',async()=>{
+  const host=fakeHost();
+  host.scratchLstat=()=>{throw enoent('scratch');};
+  const handle=await spawnReadinessHandle(host,{ready:false});
+  const proof=await handle.stop();
+  assert.deepEqual(f0Fields(proof),{physicalStopped:true,unitStopped:false,cleanup:'FAILED',cleanupCause:'NO_IDENTITY',stage:'CLEANUP'});
+  assert.equal(host.log.some(line=>line.startsWith('unlink')),false);assert.equal(host.log.includes('release'),false);
+});
+
+test('F0 cleanupCause SCRATCH_MISMATCH: the scratch file was replaced after it was identified',async()=>{
+  const host=fakeHost();
+  const handle=await spawnReadinessHandle(host);
+  host.scratchLstat=()=>({...scratchStats,ino:scratchStats.ino+1});
+  const proof=await handle.stop();
+  assert.deepEqual(f0Fields(proof),{physicalStopped:true,unitStopped:false,cleanup:'FAILED',cleanupCause:'SCRATCH_MISMATCH',stage:'CLEANUP'});
+  assert.equal(host.log.some(line=>line.startsWith('unlink')),false);assert.equal(host.log.includes('release'),false);
+});
+
+test('F0 cleanupCause UNLINK_FAILED: the scratch unlink fails and the reservation stays',async()=>{
+  const host=fakeHost();
+  const handle=await spawnReadinessHandle(host,{unlinkError:Object.assign(new Error('EACCES /private/scratch'),{code:'EACCES'})});
+  const proof=await handle.stop();
+  assert.deepEqual(f0Fields(proof),{physicalStopped:true,unitStopped:false,cleanup:'FAILED',cleanupCause:'UNLINK_FAILED',stage:'CLEANUP'});
+  assert.equal(host.log.includes('release'),false);
+});
+
+test('F0 cleanupCause RELEASE_FAILED: a reservation release error other than STORAGE_LOCKED',async()=>{
+  const host=fakeHost(),budget=fakeBudget(host);
+  budget.reserve=async()=>({release:async()=>{throw Object.assign(new Error('EIO /private/ledger'),{code:'EIO'});}});
+  const {proof}=await f0Proof(host,{budget});
+  assert.deepEqual(f0Fields(proof),{physicalStopped:true,unitStopped:false,cleanup:'FAILED',cleanupCause:'RELEASE_FAILED',stage:'CLEANUP'});
+  // An error without a code, or with a different code, is RELEASE_FAILED too.
+  const plainHost=fakeHost(),plainBudget=fakeBudget(plainHost);
+  plainBudget.reserve=async()=>({release:async()=>{throw Error('STORAGE_LOCKED');}});
+  const {proof:uncoded}=await f0Proof(plainHost,{budget:plainBudget});
+  assert.equal(uncoded.cleanupCause,'RELEASE_FAILED');
+});
+
+test('F0 cleanupCause RELEASE_LOCKED: a held .storage-lock makes the real reservation release fail with STORAGE_LOCKED (J1)',{timeout:60000},async()=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'f0-storage-lock-'));
+  try{
+    const host=fakeHost(),budget=fakeBudget(host);
+    const real=new StorageBudget({root:dir,diskQuotaBytes:1048576,tempQuotaBytes:1048576,freeFloorBytes:0});
+    budget.reserve=async()=>real.reserve({diskBytes:4096,tempBytes:4096,pendingName:'.pending-'+randomUUID(),
+      purpose:'quant-io-readiness-v1'});
+    const handle=await spawnReadinessHandle(host,{budget});
+    // Another writer holds the storage lock. release() waits its full bound (10 s), then fails STORAGE_LOCKED.
+    await fs.mkdir(path.join(dir,'.storage-lock'));
+    const proof=await handle.stop();
+    assert.deepEqual(f0Fields(proof),{physicalStopped:true,unitStopped:false,cleanup:'FAILED',cleanupCause:'RELEASE_LOCKED',stage:'CLEANUP'});
+    assert.equal(proof.launcherClosed,true);assert.equal(proof.startRegistered,true);assert.equal(proof.pendingStartsExcluded,true);
+    assert.ok(proof.cleanupMs>=5000&&f0Integer(proof.cleanupMs),'cleanup waited for the lock: '+proof.cleanupMs);
+    assert.ok(host.log.some(line=>line.startsWith('unlink')),'the scratch file was removed before the release failed');
+  }finally{await fs.rm(dir,{recursive:true,force:true});}
+});
+
+test('F0 stop proof keys carry only booleans, closed enums and bounded integers; no message, path or pid',async()=>{
+  const host=fakeHost();
+  const handle=await spawnReadinessHandle(host,{unlinkError:Object.assign(new Error('EACCES /private/scratch pid 4242'),{code:'EACCES'})});
+  const proof=await handle.stop();
+  assert.deepEqual(Object.keys(proof).sort(),['cleanup','cleanupCause','cleanupMs','launcherClosed','launcherCode','pendingStartsExcluded',
+    'physicalStopped','stage','startRegistered','stopMs','unitName','unitStopped']);
+  assert.ok(F0_STAGES.includes(proof.stage));assert.ok(['DONE','NOT_RUN','FAILED'].includes(proof.cleanup));
+  assert.ok(F0_CAUSES.includes(proof.cleanupCause));assert.ok(f0Integer(proof.stopMs)&&f0Integer(proof.cleanupMs));
+  for(const flag of ['launcherClosed','startRegistered','pendingStartsExcluded','physicalStopped','unitStopped'])
+    assert.equal(typeof proof[flag],'boolean',flag);
+  assert.doesNotMatch(JSON.stringify({...proof,unitName:undefined}),/private|4242|EACCES/);
+});
+
+test('F0 terminate stage: each pre-freeze refusal and each terminal exit reports the stage it ended in',async()=>{
+  const stageOf=async(host,options)=>{const {result}=await terminateWith(host,options);return result;};
+  // PRECHECK: no bound identity, an invalid commit, a runtime limit that is already near, an invalid budget.
+  let result=await stageOf(fakeHost(),{terminate:{bound:null}});
+  assert.equal(result.reason,'NO_BOUND_IDENTITY');assert.equal(result.stage,'PRECHECK');
+  result=await stageOf(fakeHost(),{terminate:{commit:'nope'}});
+  assert.equal(result.reason,'INVALID_COMMIT');assert.equal(result.stage,'PRECHECK');
+  result=await stageOf(fakeHost(),{timeoutMs:5000});
+  assert.equal(result.reason,'RUNTIME_LIMIT_NEAR');assert.equal(result.stage,'PRECHECK');
+  result=await stageOf(fakeHost(),{terminate:{budgetMs:1}});
+  assert.equal(result.reason,'INVALID_BUDGET');assert.equal(result.stage,'PRECHECK');
+  // PRE_FREEZE: a refusal after the identity checks and before the freeze command.
+  let host=fakeHost({maxSectors:'junk\n'});
+  result=await stageOf(host,{});
+  assert.equal(result.reason,'MAX_SECTORS_INVALID');assert.equal(result.stage,'PRE_FREEZE');
+  assert.equal(host.log.some(line=>line.includes('--user freeze')),false);
+  result=await stageOf(fakeHost(),{terminate:{bound:{...bound,pid:4243}}});
+  assert.equal(result.reason,'IDENTITY_CHANGED');assert.equal(result.stage,'PRE_FREEZE');
+  // PRE_FREEZE through a stop request that lands before the freeze (drained launch).
+  host=fakeHost({dirty:8192});
+  const handle=await spawnHandle(host,drainOptions());
+  const pending=handle.terminate({bound,commit:async()=>{}});
+  const stopping=handle.stop();
+  result=await pending;
+  assert.equal(result.reason,'STOP_REQUESTED');assert.equal(result.stage,'PRE_FREEZE');
+  assert.equal((await stopping).stage,'CLEANUP');
+  // FREEZE: the freeze command fails, or the freezer state never matches.
+  result=await stageOf(fakeHost({freezeCode:1}),{});
+  assert.equal(result.reason,'FREEZE_FAILED');assert.equal(result.stage,'FREEZE');
+  result=await stageOf(fakeHost({freezerReported:'running'}),{});
+  assert.equal(result.reason,'FREEZER_STATE_MISMATCH');assert.equal(result.stage,'FREEZE');
+  // BARRIER: the commit barrier fails (drained launch).
+  result=await stageOf(fakeHost({barrier:{mode:'reject',ms:30}}),drainOptions());
+  assert.equal(result.reason,'COMMIT_BARRIER_FAILED');assert.equal(result.stage,'BARRIER');
+  // DRAIN: dirty pages never clear before the drain ends.
+  result=await stageOf(fakeHost({dirty:8192}),drainOptions(10000));
+  assert.equal(result.reason,'WRITEBACK_PENDING');assert.equal(result.stage,'DRAIN');
+  // QUIESCENCE: dirty pages with the drain off, and counters that keep growing.
+  result=await stageOf(fakeHost({dirty:65536}),{});
+  assert.equal(result.reason,'WRITEBACK_PENDING');assert.equal(result.stage,'QUIESCENCE');
+  const growing=fakeHost();
+  growing.afterSleep=()=>{growing.counters.write+=4096;};
+  result=await stageOf(growing,{});
+  assert.equal(result.reason,'NO_QUIESCENCE');assert.equal(result.stage,'QUIESCENCE');
+  // SNAPSHOT: the process identity changes between the two snapshots.
+  const ticks=fakeHost();
+  ticks.afterSleep=()=>{ticks.startTicks='99999';};
+  result=await stageOf(ticks,{});
+  assert.equal(result.reason,'IDENTITY_CHANGED');assert.equal(result.stage,'SNAPSHOT');
+  // COMMIT: the durable commit fails.
+  result=await stageOf(fakeHost(),{terminate:{commit:async()=>{throw Error('db down');}}});
+  assert.equal(result.reason,'COMMIT_FAILED');assert.equal(result.stage,'COMMIT');
+  // POST_EXIT: a measured terminal ends after the post-exit read; an unmeasured post-exit read too.
+  result=await stageOf(fakeHost(),{});
+  assert.equal(result.measured,true);assert.equal(result.stage,'POST_EXIT');
+  result=await stageOf(fakeHost({retained:{read:0,write:69632,inode:304778}}),{});
+  assert.equal(result.reason,'POST_EXIT_TAIL_OBSERVED');assert.equal(result.stage,'POST_EXIT');
+  // Drained and measured: same.
+  result=await stageOf(fakeHost(),drainOptions());
+  assert.equal(result.measured,true);assert.equal(result.stage,'POST_EXIT');
+});
+
+test('F0 terminate stage: a stop proof that is not trusted outranks a readback failure; physicalStopped stays separate',async()=>{
+  // Physical stop failed: STOP, whether the readback worked or not.
+  let {result}=await terminateWith(fakeHost({stopResult:false}));
+  assert.equal(result.reason,'STOP_UNCONFIRMED');assert.equal(result.stage,'STOP');
+  assert.equal(result.stopProof.physicalStopped,false);assert.equal(result.stopProof.cleanup,'NOT_RUN');
+  ({result}=await terminateWith(fakeHost({stopResult:false,freezeCode:1})));
+  assert.equal(result.reason,'FREEZE_FAILED');assert.equal(result.stage,'STOP');
+  // Cleanup failed after a measured readback: the J1 shape through terminate().
+  let host=fakeHost();
+  let handle=await spawnReadinessHandle(host,{unlinkError:Object.assign(new Error('EACCES'),{code:'EACCES'})});
+  result=await handle.terminate({bound,commit:async()=>{}});
+  assert.equal(result.measured,false);assert.equal(result.reason,'STOP_UNCONFIRMED');assert.equal(result.stage,'CLEANUP');
+  assert.equal(result.stopProof.unitStopped,false);assert.equal(result.stopProof.physicalStopped,true);
+  assert.equal(result.stopProof.cleanup,'FAILED');assert.equal(result.stopProof.cleanupCause,'UNLINK_FAILED');
+  assert.equal(result.postExit,null);
+  // Cleanup failed after a readback failure: the cleanup failure wins the stage; the readback reason is kept.
+  host=fakeHost({freezeCode:1});
+  handle=await spawnReadinessHandle(host,{unlinkError:Object.assign(new Error('EACCES'),{code:'EACCES'})});
+  result=await handle.terminate({bound,commit:async()=>{}});
+  assert.equal(result.reason,'FREEZE_FAILED');assert.equal(result.stage,'CLEANUP');
+  assert.equal(result.stopProof.cleanupCause,'UNLINK_FAILED');
+  // Cleanup that works leaves the readback stage alone.
+  host=fakeHost({freezeCode:1});
+  handle=await spawnReadinessHandle(host);
+  result=await handle.terminate({bound,commit:async()=>{}});
+  assert.equal(result.reason,'FREEZE_FAILED');assert.equal(result.stage,'FREEZE');
+  assert.equal(result.stopProof.cleanup,'DONE');assert.equal(result.stopProof.unitStopped,true);
+});
+
+test('F0 stop() path: the stop proof carries the stage; a terminate after a stop shares the proof and its stage',async()=>{
+  const host=fakeHost();
+  const launcher=createIoRuntimeLauncher({ioControls:controls,allowUnsupportedPlatformForTests:true,seams:host.seams});
+  const handle=launcher.spawnPrepared({unitName});
+  await handle.ready;
+  const proof=await handle.stop();
+  assert.equal(proof.stage,'CLEANUP');assert.equal(proof.physicalStopped,true);assert.equal(proof.cleanup,'DONE');
+  const terminal=await handle.terminate({bound});
+  assert.equal(terminal.reason,'ALREADY_STOPPING');assert.equal(terminal.stopProof,proof);assert.equal(terminal.stage,proof.stage);
+  // A stop that is not physically proven keeps stage STOP on the stop() path.
+  const failedHost=fakeHost({stopResult:false});
+  const failedHandle=createIoRuntimeLauncher({ioControls:controls,allowUnsupportedPlatformForTests:true,seams:failedHost.seams})
+    .spawnPrepared({unitName});
+  await failedHandle.ready;
+  const failed=await failedHandle.stop();
+  assert.equal(failed.stage,'STOP');assert.equal(failed.physicalStopped,false);assert.equal(failed.cleanup,'NOT_RUN');
+  assert.equal((await failedHandle.terminate({bound})).stage,'STOP');
 });
