@@ -1,0 +1,83 @@
+name: O12B real-port probe
+on:
+  push:
+    paths:
+      - test/o12b-real-probe.test.js
+      - .github/workflows/o12b-real-probe.yml
+  pull_request:
+    paths:
+      - test/o12b-real-probe.test.js
+      - .github/workflows/o12b-real-probe.yml
+permissions:
+  contents: read
+jobs:
+  o12b-real-probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Start a lingering user manager
+        run: |
+          sudo apt-get update && sudo apt-get install -y dbus-user-session
+          sudo loginctl enable-linger "$USER"
+          uid=$(id -u)
+          for i in $(seq 1 60); do [ -S "/run/user/$uid/systemd/private" ] && [ -S "/run/user/$uid/bus" ] && break; sleep 1; done
+          test -S "/run/user/$uid/systemd/private"
+          test -S "/run/user/$uid/bus"
+      - name: Probe the O12B real ports
+        env:
+          O12B_REAL_PROBE: '1'
+        run: |
+          export XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
+          node --test test/o12b-real-probe.test.js
+      # GitHub keeps at most 10 notice annotations per step, so the 10 lines are published in two steps.
+      - name: Publish the sanitized probe summary (lines 1 to 5)
+        if: always()
+        env:
+          PUBLISH_FROM: '1'
+          PUBLISH_TO: '5'
+        run: |
+          f="$RUNNER_TEMP/o12b-real-probe.txt"
+          set -- O12B_MAJORS:16 O12B_STATUS:60 O12B_DIAG:200 O12B_EXCL:200 O12B_REN:200 O12B_FSYNC:100 O12B_PROC:200 O12B_NS:120 O12B_M21:200 O12B_M22:240
+          if [ ! -f "$f" ] || [ "$(wc -l < "$f")" -ne "$#" ]; then
+            echo "::error title=O12B_REAL_PROBE ubuntu-24.04::no sanitized summary"
+            exit 1
+          fi
+          n=0
+          for kc in "$@"; do
+            n=$((n + 1)); k="${kc%%:*}"; c="${kc##*:}"
+            line=$(sed -n "${n}p" "$f")
+            if printf '%s\n' "$line" | grep -qE "^${k}=[A-Za-z0-9_.,:/<>-]{1,${c}}\$"; then
+              if [ "$n" -ge "$PUBLISH_FROM" ] && [ "$n" -le "$PUBLISH_TO" ]; then echo "::notice title=O12B_REAL_PROBE ubuntu-24.04 ${k}::${line}"; fi
+            else
+              echo "::error title=O12B_REAL_PROBE ubuntu-24.04::bad ${k} line"
+              exit 1
+            fi
+          done
+      - name: Publish the sanitized probe summary (lines 6 to 10)
+        if: always()
+        env:
+          PUBLISH_FROM: '6'
+          PUBLISH_TO: '10'
+        run: |
+          f="$RUNNER_TEMP/o12b-real-probe.txt"
+          set -- O12B_MAJORS:16 O12B_STATUS:60 O12B_DIAG:200 O12B_EXCL:200 O12B_REN:200 O12B_FSYNC:100 O12B_PROC:200 O12B_NS:120 O12B_M21:200 O12B_M22:240
+          if [ ! -f "$f" ] || [ "$(wc -l < "$f")" -ne "$#" ]; then
+            echo "::error title=O12B_REAL_PROBE ubuntu-24.04::no sanitized summary"
+            exit 1
+          fi
+          n=0
+          for kc in "$@"; do
+            n=$((n + 1)); k="${kc%%:*}"; c="${kc##*:}"
+            line=$(sed -n "${n}p" "$f")
+            if printf '%s\n' "$line" | grep -qE "^${k}=[A-Za-z0-9_.,:/<>-]{1,${c}}\$"; then
+              if [ "$n" -ge "$PUBLISH_FROM" ] && [ "$n" -le "$PUBLISH_TO" ]; then echo "::notice title=O12B_REAL_PROBE ubuntu-24.04 ${k}::${line}"; fi
+            else
+              echo "::error title=O12B_REAL_PROBE ubuntu-24.04::bad ${k} line"
+              exit 1
+            fi
+          done
