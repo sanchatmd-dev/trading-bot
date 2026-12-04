@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {QuantFoundationScheduler} from '../src/postgres/quant-foundation-scheduler.js';
 import {QuantResearchFoundationWorker,assertQuantHealthRecoveryPool,QUANT_HEALTH_RECOVERY_MINIMUM_POOL,
- QUANT_PROFILE_TERMINAL_LOG_REASONS} from '../src/postgres/quant-research-foundation.js';
-import {QUANT_IO_DIAGNOSTIC_REASONS} from '../src/postgres/quant-io-runtime.js';
+ QUANT_PROFILE_TERMINAL_LOG_REASONS,QUANT_PROFILE_RUN_ERRORS} from '../src/postgres/quant-research-foundation.js';
+import {QUANT_IO_DIAGNOSTIC_REASONS,QUANT_IO_TERMINAL_STAGES,QUANT_IO_CLEANUP_STATES,
+ QUANT_IO_CLEANUP_CAUSES} from '../src/postgres/quant-io-runtime.js';
 import {prepareEnrollmentAttempt} from '../src/postgres/quant-profile-enrollment.js';
 import {createProfileEnrollmentTicketAuthority} from '../src/postgres/quant-profile-enrollment-ticket.js';
 import {profileV2Fixture} from './helpers/profile-v2-fixture.js';
@@ -148,7 +149,9 @@ for(const refusal of parentEnrollmentRefusals)test('parent enrollment refusal '+
   await assert.rejects(worker.runProfileV2(job,{}),value=>value===error);
   assert.equal(logs.length,1);
   const {elapsedMs,...record}=logs[0];
-  assert.deepEqual(record,{jobId:'job-1',proof,reason:refusal.code,drainMs:23,barrierMs:2});
+  // F0: `reason` is still the run error; runError and terminalReason are the additive fields.
+  assert.deepEqual(record,{jobId:'job-1',proof,reason:refusal.code,drainMs:23,barrierMs:2,runError:refusal.code,
+   terminalReason:proof==='MEASURED_FINAL_SETTLED'?'COMPLETE':'UNKNOWN'});
   assert.ok(Number.isSafeInteger(elapsedMs)&&elapsedMs>=0);
   assert.doesNotMatch(JSON.stringify(logs),/private|authorization diagnostic/);
   assert.equal(worker.profileOperations.size,0);
@@ -168,7 +171,8 @@ test('PROFILE V2 thrown launch uncertainty retains its safe code, terminal proof
   await assert.rejects(worker.runProfileV2(job,{}),value=>value===error);
   assert.equal(logs.length,1);
   const {elapsedMs,...record}=logs[0];
-  assert.deepEqual(record,{jobId:'job-1',proof,reason:'QUANT_IO_LAUNCH_UNCERTAIN',drainMs:32099,barrierMs:2});
+  assert.deepEqual(record,{jobId:'job-1',proof,reason:'QUANT_IO_LAUNCH_UNCERTAIN',drainMs:32099,barrierMs:2,
+   runError:'QUANT_IO_LAUNCH_UNCERTAIN',terminalReason:proof==='MEASURED_FINAL_SETTLED'?'COMPLETE':'UNKNOWN'});
   assert.ok(Number.isSafeInteger(elapsedMs)&&elapsedMs>=0);
   assert.doesNotMatch(JSON.stringify(logs),/private/);
   assert.equal(worker.profileOperations.size,0);
@@ -187,7 +191,7 @@ test('PROFILE V2 error logs exclude arbitrary codes, messages and paths; COMPLET
   await assert.rejects(worker.runProfileV2(job,{}),value=>value===error);
   assert.equal(logs.length,1);
   const {elapsedMs,...record}=logs[0];
-  assert.deepEqual(record,{jobId:'job-1',proof:'UNKNOWN_FINAL_CHARGED',reason:'UNKNOWN'});
+  assert.deepEqual(record,{jobId:'job-1',proof:'UNKNOWN_FINAL_CHARGED',reason:'UNKNOWN',runError:'OTHER',terminalReason:'UNKNOWN'});
   assert.ok(Number.isSafeInteger(elapsedMs)&&elapsedMs>=0);
   assert.doesNotMatch(JSON.stringify(logs),/private|arbitrary/);
  }
@@ -200,6 +204,104 @@ test('PROFILE V2 error logs exclude arbitrary codes, messages and paths; COMPLET
   assert.equal(logs[0].proof,proof);
   assert.equal(logs[0].reason,proof==='MEASURED_FINAL_SETTLED'?'COMPLETE':'UNKNOWN');
  }
+});
+
+// --- F0: additive terminal diagnostic fields ------------------------------------------------------------------------
+const f0Stages=['NO_HANDLE','PRECHECK','PRE_FREEZE','FREEZE','BARRIER','DRAIN','QUIESCENCE','SNAPSHOT','COMMIT','STOP','CLEANUP',
+ 'POST_EXIT','SETTLE','FALLBACK','DONE'];
+const f0CleanupStates=['DONE','NOT_RUN','FAILED'];
+const f0CleanupCauses=['NONE','NO_IDENTITY','LSTAT_FAILED','SCRATCH_MISMATCH','UNLINK_FAILED','RELEASE_LOCKED','RELEASE_FAILED'];
+
+test('F0 enums are the fixed frozen lists and the run-error list is the log reasons plus two lease codes',()=>{
+ assert.deepEqual([...QUANT_IO_TERMINAL_STAGES],f0Stages);
+ assert.deepEqual([...QUANT_IO_CLEANUP_STATES],f0CleanupStates);
+ assert.deepEqual([...QUANT_IO_CLEANUP_CAUSES],f0CleanupCauses);
+ for(const list of [QUANT_IO_TERMINAL_STAGES,QUANT_IO_CLEANUP_STATES,QUANT_IO_CLEANUP_CAUSES,QUANT_PROFILE_RUN_ERRORS])
+  assert.ok(Object.isFrozen(list)&&new Set(list).size===list.length);
+ assert.deepEqual([...QUANT_PROFILE_RUN_ERRORS],[...QUANT_PROFILE_TERMINAL_LOG_REASONS.filter(code=>code!=='COMPLETE'&&code!=='UNKNOWN'),
+  'QUANT_IO_LEASE_LOST','FOUNDATION_LEASE_LOST']);
+ for(const code of ['QUANT_IO_LEASE_LOST','FOUNDATION_LEASE_LOST','PROFILE_STOP_REQUESTED','PROFILE_COMPUTE_DEADLINE','QUANT_IO_LAUNCH_UNCERTAIN'])
+  assert.ok(QUANT_PROFILE_RUN_ERRORS.includes(code),code);
+ assert.equal(QUANT_PROFILE_RUN_ERRORS.includes('COMPLETE'),false);assert.equal(QUANT_PROFILE_RUN_ERRORS.includes('UNKNOWN'),false);
+});
+
+const stopRecord={launcherClosed:true,startRegistered:true,pendingStartsExcluded:true,physicalStopped:true,cleanup:'FAILED',
+ cleanupCause:'RELEASE_LOCKED',stopMs:12,cleanupMs:34};
+async function f0Record({diagnostic,error=null,answer={status:'CANCELLED',proof:'UNCONFIRMED'}}){
+ const {worker,job,logs}=profileTerminalLogFixture();
+ worker.profileRuntimeV2={run:async({onTerminalDiagnostic})=>{
+  if(diagnostic)onTerminalDiagnostic(diagnostic);
+  if(error)throw error;
+  return answer;
+ }};
+ if(error)await assert.rejects(worker.runProfileV2(job,{}),value=>value===error);else await worker.runProfileV2(job,{});
+ assert.equal(logs.length,1);
+ const {elapsedMs,...record}=logs[0];
+ assert.ok(Number.isSafeInteger(elapsedMs)&&elapsedMs>=0);
+ return record;
+}
+
+test('F0 log: the J1 shape keeps reason as the run error and adds terminalReason, runError, terminalStage and stop',async()=>{
+ const record=await f0Record({diagnostic:{proof:'UNCONFIRMED',reason:'STOP_UNCONFIRMED',elapsedMs:5,terminalStage:'CLEANUP',stop:stopRecord},
+  error:Object.assign(new Error('x'),{code:'QUANT_IO_LEASE_LOST',terminal:{proof:'UNCONFIRMED'}})});
+ assert.deepEqual(record,{jobId:'job-1',proof:'UNCONFIRMED',reason:'UNKNOWN',runError:'QUANT_IO_LEASE_LOST',
+  terminalReason:'STOP_UNCONFIRMED',terminalStage:'CLEANUP',stop:stopRecord});
+ // PROFILE_STOP_REQUESTED is both a log reason and a run error.
+ const stopped=await f0Record({diagnostic:{proof:'UNCONFIRMED',reason:'STOP_UNCONFIRMED',terminalStage:'STOP'},
+  error:Object.assign(new Error('x'),{code:'PROFILE_STOP_REQUESTED',terminal:{proof:'UNCONFIRMED'}})});
+ assert.equal(stopped.reason,'PROFILE_STOP_REQUESTED');assert.equal(stopped.runError,'PROFILE_STOP_REQUESTED');
+ assert.equal(stopped.terminalReason,'STOP_UNCONFIRMED');
+});
+
+test('F0 log: a run that did not throw has no runError; a terminal that never reported has no terminal fields',async()=>{
+ const measured=await f0Record({diagnostic:{proof:'MEASURED_FINAL_SETTLED',reason:'COMPLETE',terminalStage:'DONE'},
+  answer:{status:'CANCELLED',proof:'MEASURED_FINAL_SETTLED'}});
+ assert.equal(Object.hasOwn(measured,'runError'),false);
+ assert.deepEqual(measured,{jobId:'job-1',proof:'MEASURED_FINAL_SETTLED',reason:'COMPLETE',terminalReason:'COMPLETE',terminalStage:'DONE'});
+ const none=await f0Record({diagnostic:null,error:Object.assign(new Error('x'),{code:'PROFILE_V2_DISABLED'})});
+ assert.deepEqual(none,{jobId:'job-1',proof:'UNCONFIRMED',reason:'PROFILE_V2_DISABLED',runError:'PROFILE_V2_DISABLED'});
+});
+
+test('F0 log: runError, terminalReason, terminalStage and every stop field fall back or drop outside their allowlist',async()=>{
+ for(const code of ['arbitrary /private/code',undefined,null,42,'COMPLETE','UNKNOWN','complete','RUNTIME_EXCEEDED',''])
+  assert.equal((await f0Record({diagnostic:null,error:Object.assign(new Error('x'),{code})})).runError,'OTHER',String(code));
+ for(const code of QUANT_PROFILE_RUN_ERRORS)
+  assert.equal((await f0Record({diagnostic:null,error:Object.assign(new Error('x'),{code})})).runError,code);
+ // terminalReason is checked against the I/O reasons only; a PROFILE-only reason and anything else is UNKNOWN.
+ for(const [reason,expected] of [['STOP_UNCONFIRMED','STOP_UNCONFIRMED'],['WRITEBACK_PENDING','WRITEBACK_PENDING'],
+  ['PROFILE_STOP_REQUESTED','UNKNOWN'],['/private/reason','UNKNOWN'],[undefined,'UNKNOWN'],[7,'UNKNOWN']])
+  assert.equal((await f0Record({diagnostic:{proof:'UNCONFIRMED',reason}})).terminalReason,expected,String(reason));
+ // COMPLETE needs the measured proof, as for reason.
+ assert.equal((await f0Record({diagnostic:{proof:'UNKNOWN_FINAL_CHARGED',reason:'COMPLETE'}})).terminalReason,'UNKNOWN');
+ for(const stage of ['/private/stage','done',undefined,null,5,{}])
+  assert.equal(Object.hasOwn(await f0Record({diagnostic:{proof:'UNCONFIRMED',reason:'UNKNOWN',terminalStage:stage}}),'terminalStage'),false);
+ const dirty={launcherClosed:'yes',startRegistered:1,pendingStartsExcluded:true,physicalStopped:false,cleanup:'/private/cleanup',
+  cleanupCause:'unlink failed at /private/path',stopMs:-1,cleanupMs:600001,unitName:'robot-quant-x.service',pid:4242,launcherCode:255,
+  message:'private'};
+ const record=await f0Record({diagnostic:{proof:'UNCONFIRMED',reason:'UNKNOWN',stop:dirty}});
+ assert.deepEqual(record.stop,{pendingStartsExcluded:true,physicalStopped:false});
+ assert.doesNotMatch(JSON.stringify(record),/private|robot-quant/);
+ assert.doesNotMatch(JSON.stringify(record.stop),/4242|255/);
+ const bounds=await f0Record({diagnostic:{proof:'UNCONFIRMED',reason:'UNKNOWN',stop:{stopMs:0,cleanupMs:600000}}});
+ assert.deepEqual(bounds.stop,{stopMs:0,cleanupMs:600000});
+ for(const stop of [{},null,'x',7,{unitName:'robot-quant-x.service'}])
+  assert.equal(Object.hasOwn(await f0Record({diagnostic:{proof:'UNCONFIRMED',reason:'UNKNOWN',stop}}),'stop'),false,JSON.stringify(stop));
+});
+
+test('F0 log: the record key set and every value class are fixed, so no path, pid or text can leak',async()=>{
+ const keys=['jobId','proof','reason','runError','terminalReason','terminalStage','stop','drainMs','elapsedMs','barrierMs','childDiagnostic'];
+ const record=await f0Record({diagnostic:{proof:'UNCONFIRMED',reason:'STOP_UNCONFIRMED',terminalStage:'CLEANUP',drainMs:3,barrierMs:4,
+  stop:{...stopRecord,path:'/private/path',pid:4242},path:'/private/diagnostic',pid:4242,unitName:'robot-quant-x.service'},
+  error:Object.assign(new Error('/private/message'),{code:'/private/code',terminal:{proof:'UNCONFIRMED'},path:'/private/error-path',pid:4242})});
+ assert.deepEqual(Object.keys(record).sort(),[...keys].filter(key=>key!=='childDiagnostic'&&key!=='elapsedMs').sort());
+ assert.deepEqual(Object.keys(record.stop).sort(),['cleanup','cleanupCause','cleanupMs','launcherClosed','pendingStartsExcluded',
+  'physicalStopped','startRegistered','stopMs']);
+ assert.equal(record.runError,'OTHER');assert.ok(QUANT_IO_DIAGNOSTIC_REASONS.includes(record.terminalReason));
+ assert.ok(QUANT_IO_TERMINAL_STAGES.includes(record.terminalStage));
+ assert.ok(QUANT_IO_CLEANUP_STATES.includes(record.stop.cleanup));assert.ok(QUANT_IO_CLEANUP_CAUSES.includes(record.stop.cleanupCause));
+ for(const flag of ['launcherClosed','startRegistered','pendingStartsExcluded','physicalStopped'])assert.equal(typeof record.stop[flag],'boolean');
+ for(const field of ['stopMs','cleanupMs'])assert.ok(Number.isSafeInteger(record.stop[field])&&record.stop[field]>=0&&record.stop[field]<=600000);
+ assert.doesNotMatch(JSON.stringify(record),/private|robot-quant/);
 });
 
 test('the PROFILE V2 terminal log keeps every listed reason and maps any other reason to UNKNOWN',{timeout:10000},async()=>{

@@ -98,8 +98,10 @@ beforeEach(async()=>{
         let released=false,stopResult=null,terminatePromise=null,stopRequested=false;
         const proof={unitName,group,cgroupInode:23,invocationId};
         const stopOnce=()=>{
+          // Like the real launcher proof, including the F0 diagnostic fields.
           if(!stopResult){stops++;events.push('stop');stopResult={unitName,launcherClosed:true,
-            startRegistered:true,pendingStartsExcluded:true,unitStopped:true};}
+            startRegistered:true,pendingStartsExcluded:true,unitStopped:true,physicalStopped:true,cleanup:'DONE',
+            cleanupCause:'NONE',stopMs:1,cleanupMs:0,stage:'CLEANUP',...(terminal?.stopExtra??{})};}
           return stopResult;
         };
         const handle={payloadHash:hash(payload),ready:readyGate?readyGate.then(()=>proof):Promise.resolve(proof),
@@ -745,7 +747,13 @@ test('product worker happy path quiets heartbeat throughout a long terminal and 
   assert.equal(f.logs.length,1);assert.equal(f.logs[0].proof,'MEASURED_FINAL_SETTLED');
   assert.equal(f.logs[0].drainMs,80);assert.equal(f.logs[0].barrierMs,7);
   assert.ok(Number.isSafeInteger(f.logs[0].elapsedMs));assert.ok(f.logs[0].elapsedMs>=180);
-  assert.deepEqual(Object.keys(f.logs[0]).sort(),['barrierMs','childDiagnostic','drainMs','elapsedMs','jobId','proof','reason']);
+  assert.deepEqual(Object.keys(f.logs[0]).sort(),['barrierMs','childDiagnostic','drainMs','elapsedMs','jobId','proof','reason',
+    'stop','terminalReason','terminalStage']);
+  // F0: a measured run logs the terminal's own reason COMPLETE, ends in DONE and has no run error.
+  assert.equal(f.logs[0].reason,'COMPLETE');assert.equal(f.logs[0].terminalReason,'COMPLETE');
+  assert.equal(f.logs[0].terminalStage,'DONE');assert.equal(Object.hasOwn(f.logs[0],'runError'),false);
+  assert.deepEqual(f.logs[0].stop,{launcherClosed:true,startRegistered:true,pendingStartsExcluded:true,physicalStopped:true,
+    cleanup:'DONE',cleanupCause:'NONE',stopMs:1,cleanupMs:0});
   // This synthetic launcher has no stderr observer. Unknown observation cannot assert launcher or kernel exit.
   assert.deepEqual(f.logs[0].childDiagnostic,{version:'profile-child-diagnostic-v1',code:'UNKNOWN',byteCount:0,
     byteCountExact:false,truncated:false,closeObserved:false,exitStatus:null,exitStatusKnown:false,
@@ -821,10 +829,60 @@ test('product worker unconfirmed stop retains durable quarantine for offline rec
   assert.equal(f.logs.length,1);assert.equal(f.logs[0].proof,'UNCONFIRMED');
 });
 
+test('F0 J1 shape: an owner cancel while the readiness cleanup is blocked by a held storage lock is logged, not inferred',{timeout:15000},async()=>{
+  const f=await productWorker();terminal={};holdResult=true;
+  const tick=f.worker.tick();await until(()=>launcherHandle&&deliverFrame!==null);
+  // The unit is stopped physically, but the readiness scratch cleanup fails: the release hit a held .storage-lock.
+  launcherHandle.stop=async()=>({unitName:quantIoUnitName(claimed.job_id,operationId),launcherClosed:true,startRegistered:true,
+    pendingStartsExcluded:true,unitStopped:false,physicalStopped:true,cleanup:'FAILED',cleanupCause:'RELEASE_LOCKED',
+    stopMs:42,cleanupMs:10020,stage:'CLEANUP'});
+  await scheduler.cancel(claimed.owner_id,claimed.job_id);
+  await tick;
+  assert.equal(f.logs.length,1);
+  const {elapsedMs,childDiagnostic,...record}=f.logs[0];
+  assert.ok(Number.isSafeInteger(elapsedMs)&&elapsedMs>=0);assert.equal(childDiagnostic.version,'profile-child-diagnostic-v1');
+  // The owner cancel reaches the run loop by two paths that race: the worker's own stop signal (PROFILE_STOP_REQUESTED) or the
+  // lost lease (QUANT_IO_LEASE_LOST). `reason` keeps its old meaning, the run error through the old reason list, so it is
+  // UNKNOWN for a lost lease; runError names the error in both cases. The new fields carry the terminal's own view.
+  assert.ok(['PROFILE_STOP_REQUESTED','QUANT_IO_LEASE_LOST'].includes(record.runError),record.runError);
+  assert.equal(record.reason,record.runError==='PROFILE_STOP_REQUESTED'?'PROFILE_STOP_REQUESTED':'UNKNOWN');
+  assert.deepEqual(record,{jobId:claimed.job_id,proof:'UNCONFIRMED',reason:record.reason,runError:record.runError,
+    terminalReason:'STOP_UNCONFIRMED',terminalStage:'CLEANUP',
+    stop:{launcherClosed:true,startRegistered:true,pendingStartsExcluded:true,physicalStopped:true,cleanup:'FAILED',
+      cleanupCause:'RELEASE_LOCKED',stopMs:42,cleanupMs:10020}});
+  // Behaviour is untouched: the launch stays RELEASED and the job STOPPING, as for any unconfirmed stop.
+  assert.equal((await launchRows())[0].state,'RELEASED');assert.equal((await jobRow()).status,'STOPPING');
+});
+
+test('F0 a stop proof from an emergency stop carries its stage and cleanup into the log (stop() path)',{timeout:15000},async()=>{
+  const f=await productWorker();holdResult=true;
+  const tick=f.worker.tick();await until(()=>launcherHandle&&deliverFrame!==null);
+  launcherHandle.stop=async()=>({unitName:quantIoUnitName(claimed.job_id,operationId),launcherClosed:true,startRegistered:true,
+    pendingStartsExcluded:true,unitStopped:false,physicalStopped:true,cleanup:'FAILED',cleanupCause:'RELEASE_LOCKED',
+    stopMs:7,cleanupMs:9,stage:'CLEANUP'});
+  await f.worker.stop();await tick;
+  assert.equal(f.logs.length,1);
+  assert.equal(f.logs[0].proof,'UNCONFIRMED');assert.equal(f.logs[0].terminalReason,'STOP_UNCONFIRMED');
+  assert.equal(f.logs[0].terminalStage,'CLEANUP');assert.equal(f.logs[0].stop.cleanupCause,'RELEASE_LOCKED');
+  assert.equal(f.logs[0].stop.physicalStopped,true);assert.equal(f.logs[0].stop.cleanup,'FAILED');
+  assert.equal(typeof f.logs[0].runError,'string');
+});
+
 test('measured readback without a committed settle does not log COMPLETE',async()=>{
   const logs=[];terminal={};adapter.io.settleMeasured=async()=>false;
   const answer=await adapter.run({...args(),onTerminalDiagnostic:value=>logs.push(value)});
   assert.equal(answer.proof,'UNKNOWN_FINAL_CHARGED');assert.equal(logs[0].reason,'UNKNOWN');
+});
+
+test('F0 terminal diagnostic drops any stop-proof value outside its closed class and never reports a stage it did not enter',async()=>{
+  const logs=[];terminal={measured:false,noMeasurement:true,stopExtra:{cleanup:'/private/cleanup',cleanupCause:'/private/path',
+    stage:'/private/stage',stopMs:-5,cleanupMs:600001,physicalStopped:'yes',pid:4242,message:'private'}};
+  const answer=await adapter.run({...args(),onTerminalDiagnostic:record=>logs.push(record)});
+  assert.equal(answer.proof,'UNKNOWN_FINAL_CHARGED');assert.equal(logs.length,1);
+  // No launcher stage is known, so the fallback marks itself; the stop facts keep only the valid booleans.
+  assert.equal(logs[0].terminalStage,'FALLBACK');
+  assert.deepEqual(logs[0].stop,{launcherClosed:true,startRegistered:true,pendingStartsExcluded:true});
+  assert.doesNotMatch(JSON.stringify(logs[0]),/private|4242/);
 });
 
 test('terminal diagnostic callback omits arbitrary metadata and cannot change result or accounting',async()=>{
@@ -832,7 +890,11 @@ test('terminal diagnostic callback omits arbitrary metadata and cannot change re
     source:'/private/source',result:'secret',elapsedMs:-1}};
   const answer=await adapter.run({...args(),onTerminalDiagnostic:record=>{logs.push(record);throw Error('log unavailable');}});
   assert.equal(answer.proof,'UNKNOWN_FINAL_CHARGED');assert.equal(logs.length,1);
-  assert.deepEqual(Object.keys(logs[0]).sort(),['barrierMs','drainMs','elapsedMs','proof','reason']);
+  assert.deepEqual(Object.keys(logs[0]).sort(),['barrierMs','drainMs','elapsedMs','proof','reason','stop','terminalStage']);
+  // F0: the unmeasured fallback keeps the stage the stop proof ended in, and only closed fields of that proof.
+  assert.equal(logs[0].terminalStage,'CLEANUP');
+  assert.deepEqual(logs[0].stop,{launcherClosed:true,startRegistered:true,pendingStartsExcluded:true,physicalStopped:true,
+    cleanup:'DONE',cleanupCause:'NONE',stopMs:1,cleanupMs:0});
   assert.equal(logs[0].drainMs,19);assert.equal(logs[0].barrierMs,3);assert.ok(logs[0].elapsedMs>=0);
   assert.equal((await jobRow()).status,'CANCELLED');assert.equal((await ledgerRows())[0].state.operations[0].status,'CRASHED');
 });
