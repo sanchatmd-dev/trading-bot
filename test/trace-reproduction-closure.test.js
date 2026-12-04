@@ -172,10 +172,12 @@ test('C1 one changed byte in any listed file rotates the hash; one dropped file 
 /* Rotated by QR-3 hardening slice B (owner GO OG-2, 2026-11-07): the QR-3 wiring module and the finalizer header comments changed; no manifest entry added.
  * Old to new: FOUNDATION 6ac7670086b22483... to 904395187c44a093...; FIXED_EVAL af986ecbad354e85... to 39c390dec437100c.... LEGACY unchanged (a6be760ef6c72a8f...),
  * and the trace closure itself is unchanged (833e4c1e8eda2de2...). */
+/* Rotated by the F0 terminal-log change (2026-12-04, SB672, SB686): quant-research-foundation.js, quant-io-runtime.js and io-runtime-launcher.js changed.
+ * Old to new: FOUNDATION 904395187c44a093... to 1e5ce6f6a70acbe1...; FIXED_EVAL 39c390dec437100c... to e66a31e56ad01db9.... LEGACY unchanged (a6be760ef6c72a8f...). */
 const BASE_HASHES = Object.freeze({
   LEGACY: 'a6be760ef6c72a8f8739ac43382de3d0e69fd4070697ddafd9bca012607f97f9',
-  FOUNDATION: '904395187c44a0933d2cf51639fb41070d3e73e8702da1f9c4389e83066f8a6f',
-  FIXED_EVAL: '39c390dec437100cdd4e6f7e029adfd7169929a7fa8178025782904c57853994'});
+  FOUNDATION: '1e5ce6f6a70acbe1e888c646a1dbfa6c6a3eb1704ab85c681aa971348024cd7e',
+  FIXED_EVAL: 'e66a31e56ad01db9cb2b35ea9edd5cc7ab8790e169e6ff8f33f33c71baec742b'});
 const fixedEvalFormula = async () => hash(canonical({version: 'fixed-eval-closure-v1', files: Object.fromEntries(await Promise.all(FIXED_EVAL_ENGINE_FILES.map(async name => [name, hash(Buffer.from((await read(name)).toString('latin1').replaceAll('\r\n', '\n'), 'latin1'))])))}));
 
 test('C1 the engine hashes of the checkout equal the authorized candidate pins', async () => {
