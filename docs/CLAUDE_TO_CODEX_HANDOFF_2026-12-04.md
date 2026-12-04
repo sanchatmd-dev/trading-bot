@@ -1,5 +1,7 @@
 # Claude to Codex: project and latest-work handoff
 
+Note, 2026-12-04: this handoff was not taken up. At about 18:55 UTC on 2026-12-03 the owner asked this Claude session to continue as sole root at the maximum agent cap and to keep the staging login alive (SB671; SB673 corrects the heading times). The Claude root is the sole root again, and the text below is kept as history of the first request (SB670).
+
 Date: 2026-12-03 UTC (2026-12-04 in Asia/Bangkok). Repository: `sanchatmd-dev/trading-bot`.
 
 ## Authority and transfer state
