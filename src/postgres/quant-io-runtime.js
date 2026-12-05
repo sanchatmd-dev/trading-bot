@@ -2,9 +2,15 @@ import {canonical,hash,fail} from '../pine-bridge/source.js';
 import path from 'node:path';
 import {reserveIoOperation,bindIoOperation,observeIoOperation,getIoStopDecision} from '../quant-research/io-budget-ledger.js';
 import {validateFoundationRequestV2} from '../quant-research/foundation-contract-v2.js';
-import {QUANT_IO_TERMINAL_STAGES,QUANT_IO_CLEANUP_STATES,QUANT_IO_CLEANUP_CAUSES,
+import {QUANT_IO_TERMINAL_STAGES,QUANT_IO_CLEANUP_STATES,QUANT_IO_CLEANUP_CAUSES,QUANT_IO_LOCK_BREAK_STATES,
  QUANT_IO_DIAGNOSTIC_MAX_MS} from '../quant-research/io-runtime-launcher.js';
-export {QUANT_IO_TERMINAL_STAGES,QUANT_IO_CLEANUP_STATES,QUANT_IO_CLEANUP_CAUSES,QUANT_IO_DIAGNOSTIC_MAX_MS};
+export {QUANT_IO_TERMINAL_STAGES,QUANT_IO_CLEANUP_STATES,QUANT_IO_CLEANUP_CAUSES,QUANT_IO_LOCK_BREAK_STATES,
+ QUANT_IO_DIAGNOSTIC_MAX_MS};
+/** F3d: what start() recorded when it failed before the spawn was ever invoked. STOP_PROVEN_NO_SPAWN: the launch row moved
+ * STARTING to STOP_PROVEN. CAS_SKIPPED: the row was not the STARTING row of this lease and unit, so nothing was written.
+ * CAS_FAILED: the transaction failed, so nothing was written. Reported once, by the terminal.
+ */
+export const QUANT_IO_START_ABORTS=Object.freeze(['STOP_PROVEN_NO_SPAWN','CAS_SKIPPED','CAS_FAILED']);
 import {terminalReadbackDigest,POST_EXIT_MEASURED,COMMIT_LOCK_TIMEOUT_MS,COMMIT_BOUND_MS} from '../quant-research/io-terminal.js';
 import {finalizeProfileEnrollmentLocked,readProfileCompletionOutcome,refreshProfileCompletionTicket,
  profileCompletionAttempt,profileCompletionVeto,recordProfileCompletionProof,prepareEnrollmentAttempt,
@@ -26,7 +32,8 @@ export const QUANT_IO_DIAGNOSTIC_REASONS=Object.freeze(['COMPLETE','STOP_REQUEST
 const diagnosticReasons=new Set(QUANT_IO_DIAGNOSTIC_REASONS);
 // F0 diagnostic enums come from the launcher, the one source of the stage and cleanup lists.
 const terminalStages=new Set(QUANT_IO_TERMINAL_STAGES),cleanupStates=new Set(QUANT_IO_CLEANUP_STATES),
- cleanupCauses=new Set(QUANT_IO_CLEANUP_CAUSES);
+ cleanupCauses=new Set(QUANT_IO_CLEANUP_CAUSES),lockBreakStates=new Set(QUANT_IO_LOCK_BREAK_STATES),
+ startAbortStates=new Set(QUANT_IO_START_ABORTS);
 const stageOf=value=>terminalStages.has(value)?value:null;
 /** F0: the stop-proof facts the terminal log may carry. Booleans, closed enums and bounded integers only; any other
  * field of the proof (unit name, launcher code, an unknown key) is dropped, and a value outside its class is omitted.
@@ -38,6 +45,7 @@ const stopDiagnostic=proof=>{
    if(typeof proof[field]==='boolean')stop[field]=proof[field];
   if(cleanupStates.has(proof.cleanup))stop.cleanup=proof.cleanup;
   if(cleanupCauses.has(proof.cleanupCause))stop.cleanupCause=proof.cleanupCause;
+  if(lockBreakStates.has(proof.lockBreak))stop.lockBreak=proof.lockBreak;
   for(const field of ['stopMs','cleanupMs'])
    if(safe(proof[field])&&proof[field]<=QUANT_IO_DIAGNOSTIC_MAX_MS)stop[field]=proof[field];
   return Object.keys(stop).length?Object.freeze(stop):null;
@@ -121,6 +129,7 @@ export class QuantIoRuntime {
     this.clock=clock;this.handles=new Map();this.boundIdentity=new Map();
     this.releaseAllowed=new Set();this.releaseDisabled=new Set();
     this.terminals=new Map();
+    this.startAborts=new Map();
     this.emergency=new Set();
   }
 
@@ -253,7 +262,8 @@ export class QuantIoRuntime {
       await this.db.query("UPDATE quant_io_launches SET state='STARTING' WHERE job_id=$1 AND operation_id=$2",[jobId,operationId]);
       return row;
     });
-    let handle=null,preparation=null;
+    // F3d: true from the line right before the spawn call. While it is false, host.spawn never ran for this row.
+    let handle=null,preparation=null,spawnInvoked=false;
     try{
       if(this.launcher.prepare)preparation=await this.launcher.prepare({unitName:intent.unit_name,
         payload:this.payloads.get(key(jobId,operationId))});
@@ -264,6 +274,7 @@ export class QuantIoRuntime {
         const current=this.clock();
         if(!Number.isSafeInteger(current)||job.lease_until<=current||job.deadline_at<=current)throw lost();
         // No await between final scheduler check and this synchronous spawn.
+        spawnInvoked=true;
         handle=preparation?preparation.spawnPrepared():this.launcher.spawnPrepared({unitName:row.unit_name});
         if(!handle||handle.payloadHash!==row.payload_hash||
           typeof handle.release!=='function'||typeof handle.stop!=='function')throw uncertain();
@@ -272,10 +283,32 @@ export class QuantIoRuntime {
       });
       return {unitName:intent.unit_name};
     }catch(error){
+      let abortUncertain=false;
       if(handle)await handle.stop().catch(()=>{});
-      else if(preparation)try{await preparation.abort();}catch{throw uncertain();}
+      else if(preparation)try{await preparation.abort();}catch{abortUncertain=true;}
+      // F3d: the spawn was never invoked, so no unit exists for this row. Record that fact, then fail as before.
+      if(!handle&&!spawnInvoked)
+        this.startAborts.set(key(jobId,operationId),await this.#recordNoSpawn({jobId,leaseToken,operationId,unitName:intent.unit_name}));
+      if(abortUncertain)throw uncertain();
       throw error;
     }
+  }
+
+  /** F3d: one compare-and-set under the job lock. The STARTING row of this lease and unit moves to STOP_PROVEN (schema
+   * allows STARTING to SPAWNED or STOP_PROVEN only). Any other row state or a failed transaction writes nothing.
+   * `unit_name` is UNIQUE and only the lease holder moves a row out of INTENT_RECORDED, so with spawnInvoked false no
+   * other process can have started this unit. Never throws.
+   */
+  async #recordNoSpawn({jobId,leaseToken,operationId,unitName}){
+    try{
+      return await this.locked(jobId,leaseToken,async({intent})=>{
+        const row=intent.find(item=>item.operation_id===operationId);
+        if(!row||row.state!=='STARTING'||row.lease_token!==leaseToken||row.unit_name!==unitName)return 'CAS_SKIPPED';
+        const moved=await this.db.query("UPDATE quant_io_launches SET state='STOP_PROVEN' WHERE job_id=$1 AND operation_id=$2 AND state='STARTING' AND lease_token=$3 AND unit_name=$4",
+          [jobId,operationId,leaseToken,unitName]);
+        return moved.rowCount===1?'STOP_PROVEN_NO_SPAWN':'CAS_SKIPPED';
+      },{active:false});
+    }catch{return 'CAS_FAILED';}
   }
 
   async bind({jobId,leaseToken,operationId}){
@@ -601,8 +634,10 @@ export class QuantIoRuntime {
     // F0: the stage the terminal ended in. No handle: NO_HANDLE. With a handle: the launcher stage, then SETTLE for the
     // measured settlement, then DONE once a measured terminal completes. FALLBACK marks a fallback with no earlier stage.
     let stage=handle?null:'NO_HANDLE';
+    const startAbort=startAbortStates.has(this.startAborts.get(id))?this.startAborts.get(id):null;
     const started=performance.now();
     const complete=(status,proof)=>{
+      this.startAborts.delete(id);
       if(typeof onTerminalDiagnostic==='function'){
         const timing=outcome?.readbackEvidence??outcome?.diagnostic;
         const drainMs=timing?.drainMs??timing?.drain?.durationMs,barrierMs=timing?.barrierMs;
@@ -611,7 +646,7 @@ export class QuantIoRuntime {
         const stop=stopDiagnostic(launcherProof);
         try{onTerminalDiagnostic(Object.freeze({proof,reason,elapsedMs:Math.max(0,Math.round(performance.now()-started)),
           ...(safe(drainMs)?{drainMs}:{}),...(safe(barrierMs)?{barrierMs}:{}),
-          ...(stage?{terminalStage:stage}:{}),...(stop?{stop}:{})}));}catch{}
+          ...(stage?{terminalStage:stage}:{}),...(stop?{stop}:{}),...(startAbort?{startAbort}:{})}));}catch{}
       }
       return {status,proof};
     };
@@ -638,9 +673,11 @@ export class QuantIoRuntime {
         await chargeUnconfirmed();
         return complete('STOPPING','UNCONFIRMED');
       }
-      digest=hash(canonical({version:'quant-io-stop-proof-v1',jobId,operationId,
+      // F3a: unitStopped is the physical stop; the readiness cleanup result is part of the digest (v2), so the stored
+      // digest never claims the version 1 meaning (cleanup done).
+      digest=hash(canonical({version:'quant-io-stop-proof-v2',jobId,operationId,
         unitName:proof.unitName,launcherClosed:true,startRegistered:true,
-        pendingStartsExcluded:true,unitStopped:true}));
+        pendingStartsExcluded:true,unitStopped:true,cleanup:cleanupStates.has(proof.cleanup)?proof.cleanup:'NOT_RUN'}));
       if(outcome?.measured===true&&committed!==null&&outcome.frozenSample&&
         committed===canonical(outcome.frozenSample)&&POST_EXIT_MEASURED.includes(outcome.postExit)){
         stage='SETTLE';

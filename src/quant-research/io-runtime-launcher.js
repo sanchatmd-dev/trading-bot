@@ -7,7 +7,7 @@ import {readFile,stat,lstat,unlink,open,realpath,statfs} from 'node:fs/promises'
 import {hash,canonical} from '../pine-bridge/source.js';
 import {assertIoStorageDevice,readCgroupIo,readCgroupIoLimits,systemdIoProperties,validateIoControls} from './io-controls.js';
 import {stopQuantUnit} from './process-supervisor.js';
-import {StorageBudget} from './storage-budget.js';
+import {StorageBudget,STORAGE_OTHER_BOOT_PROOF,STORAGE_LOCK_ADOPT_LABELS} from './storage-budget.js';
 import {observeLauncherStderr} from './profile-child-diagnostic.js';
 import {validateFoundationRequestV2} from './foundation-contract-v2.js';
 import {validateTerminalPolicy} from './capacity-contract.js';
@@ -35,7 +35,23 @@ export const QUANT_IO_TERMINAL_STAGES=Object.freeze(['NO_HANDLE','PRECHECK','PRE
 export const QUANT_IO_CLEANUP_STATES=Object.freeze(['DONE','NOT_RUN','FAILED']);
 export const QUANT_IO_CLEANUP_CAUSES=Object.freeze(['NONE','NO_IDENTITY','LSTAT_FAILED','SCRATCH_MISMATCH',
   'UNLINK_FAILED','RELEASE_LOCKED','RELEASE_FAILED']);
+/** F2b: the online lock break of the physically stopped child. NOT_RUN is the launcher's own label (nothing stopped, or no
+ * storage budget, so nothing was read); the rest are the closed labels of StorageBudget.adoptDeadLock().
+ */
+export const QUANT_IO_LOCK_BREAK_STATES=Object.freeze(['NOT_RUN',...STORAGE_LOCK_ADOPT_LABELS]);
+/** F3b: causes of a storage lock refusal at the pre-reserve gate (phase PRE_RESERVE) and the prepare backstop (PREPARE). */
+export const QUANT_IO_LOCK_GATE_CAUSES=Object.freeze(['STORAGE_LOCK_STALE','STORAGE_LOCK_SUSPECT','STORAGE_LOCK_FAILED']);
 export const QUANT_IO_DIAGNOSTIC_MAX_MS=600000;
+const LOCK_GATE_TOKENLESS_AGE_MS=60000;
+/** AM-4: when an online adoption fails after its own record is in place, this live worker may still own the storage lock and
+ * must exit non-zero so the next start adopts it. The worker entry point registers the handler; without one nothing happens.
+ */
+let failStopHandler=null;
+export function setQuantIoFailStopHandler(handler){
+  if(handler!==null&&typeof handler!=='function')throw fail('QUANT_IO_LAUNCH_CONFIGURATION_REQUIRED');
+  const previous=failStopHandler;failStopHandler=handler;return previous;
+}
+const requestFailStop=()=>{try{failStopHandler?.();}catch{}};
 const boundedMs=value=>Number.isFinite(value)?Math.min(QUANT_IO_DIAGNOSTIC_MAX_MS,Math.max(0,Math.round(value))):0;
 const CLEANUP_OK=Object.freeze({ok:true,cause:'NONE'});
 // Terminal readback failures never throw past terminate(); they select the unknown-final fallback.
@@ -476,6 +492,55 @@ export function createIoRuntimeLauncher(options={}){
   const storageRoot=storageBudget?storageBudget.root:null;
   if(protocol!==null&&protocol!==PROFILE||protocol===PROFILE&&!storageBudget)
     throw fail('QUANT_IO_LAUNCH_CONFIGURATION_REQUIRED');
+  // SB741 ruling 2 / SB742 P3-4: another-boot proof is passed to the storage lock only after assertIoStorageDevice has passed
+  // for this root in this process (set in prepare(), right after that check). The AM-5 static test pins this single source.
+  let deviceProven=false;
+  const bootProof=()=>deviceProven?STORAGE_OTHER_BOOT_PROOF:undefined;
+  // F3c latch: token of the lock instance whose release failed with RELEASE_LOCKED and was not adopted. Memory only.
+  let storageSuspect=null;
+  const labelOf=result=>QUANT_IO_LOCK_BREAK_STATES.includes(result?.label)&&result.label!=='NOT_RUN'?result.label:'FAILED';
+  /** The only online adoption call site of the launcher. A failStop result asks the worker to exit (AM-4). */
+  const adoptLock=async(mode,bind)=>{
+    const result=await storageBudget.adoptDeadLock({mode,...(bind?{bind}:{}),otherBootProof:bootProof()});
+    if(result?.failStop===true)requestFailStop();
+    return result;
+  };
+  /** F2b: after the physical stop, break the lock of this launcher's own dead child. Never throws. */
+  const breakChildLock=async lastIdentity=>{
+    try{
+      if(!lastIdentity){
+        const state=await storageBudget.readLockState({otherBootProof:bootProof()});
+        return state.lock==='ABSENT'?'NOT_NEEDED':'NOT_ELIGIBLE_OWNER';
+      }
+      return labelOf(await adoptLock('ONLINE_CHILD',lastIdentity));
+    }catch{return 'FAILED';}
+  };
+  /** F3c: after a RELEASE_LOCKED cleanup that was not adopted, remember the token of the lock that blocks the release. */
+  const latchSuspect=async()=>{
+    try{
+      const state=await storageBudget.readLockState({otherBootProof:bootProof()});
+      storageSuspect=state.lock==='PRESENT'&&typeof state.token==='string'?state.token:null;
+    }catch{storageSuspect=null;}
+  };
+  /** F3b (AM-1): adopt a dead lock first (GATE mode, research worker only), then refuse only what no one can reclaim now:
+   * an owner still DEAD (the adoption could not clear it), a token-less, unparseable or leftover form older than 60 s, or the
+   * latched token. ALIVE and UNKNOWN owners pass: lock holds last milliseconds and the normal 10 s wait applies.
+   * The read after the adoption never writes.
+   */
+  const lockGate=async phase=>{
+    const refuse=cause=>{throw Object.assign(fail('QUANT_IO_LAUNCH_CONFIGURATION_REQUIRED'),
+      {ioDiagnostic:Object.freeze({phase,cause})});};
+    let adopted;
+    try{adopted=await adoptLock('GATE');}catch{adopted={label:'FAILED',failStop:false};}
+    if(adopted?.failStop===true)refuse('STORAGE_LOCK_FAILED');
+    const state=await storageBudget.readLockState({otherBootProof:bootProof()});
+    if(state.lock==='ABSENT'){storageSuspect=null;return;}
+    if(storageSuspect!==null&&state.token!==storageSuspect)storageSuspect=null;
+    if(storageSuspect!==null)refuse('STORAGE_LOCK_SUSPECT');
+    const aged=Number.isFinite(state.ageMs)&&state.ageMs>LOCK_GATE_TOKENLESS_AGE_MS;
+    const damaged=['TOKENLESS','UNPARSEABLE','UNKNOWN_ENTRIES'].includes(state.form)||state.leftovers>0;
+    if(state.ownerState==='DEAD'||damaged&&aged)refuse('STORAGE_LOCK_STALE');
+  };
   const spawnPrepared=({unitName},readiness=null,profilePayload=null)=>{
       if(!validUnit(unitName))throw fail('INVALID_QUANT_PROCESS_REQUEST');
       if(storageBudget&&!readiness)throw fail('QUANT_IO_READINESS_CONFIGURATION_REQUIRED');
@@ -525,7 +590,7 @@ export function createIoRuntimeLauncher(options={}){
       profileResult?.catch(()=>{});
       let startRegistered=false,readyState=false;
       let previousSample=null;
-      let cleanupDone=false,readinessIdentity=null;
+      let cleanupDone=false,readinessIdentity=null,lastIdentity=null;
       // F0: last readback stage this handle entered. One tracker per handle, set by terminate and by frozenReadback (through
       // ctx.enter). stopUnitOnce reports its own stage (STOP, or CLEANUP once the unit is physically stopped) in the proof, so
       // a stop() that races a readback never shows a readback stage. Diagnostic only.
@@ -656,8 +721,10 @@ export function createIoRuntimeLauncher(options={}){
         inspectIoRuntimeMembership(membership,group);
         if(!Number.isSafeInteger(limits.inode)||limits.inode<=0)
           throw fail('QUANT_IO_IDENTITY_UNAVAILABLE');
-        return {unitName,group,pid,invocationId,procStartTicks:inspectIoRuntimeProc(processState,pid),
-          cgroupInode:limits.inode};
+        const procStartTicks=inspectIoRuntimeProc(processState,pid);
+        // F2b: the identity of the child as last read from systemd and /proc. The lock break binds the lock owner to it.
+        lastIdentity=Object.freeze({pid,startTicks:procStartTicks});
+        return {unitName,group,pid,invocationId,procStartTicks,cgroupInode:limits.inode};
       };
       const spawnedAt=host.clock(),runtimeMs=Math.ceil(timeoutMs/1000)*1000;
       let terminatePromise=null,stopRequested=false;
@@ -681,17 +748,21 @@ export function createIoRuntimeLauncher(options={}){
           const pending=await host.command('systemctl',['--user','list-jobs','--no-legend','--no-pager'],2000);
           const stopped=startRegistered&&unitStopped===true&&closed&&pending.code===0&&!pending.output.includes(unitName);
           const stopMs=boundedMs(Date.now()-stopStartedAt);
-          // F0: physicalStopped is the physical stop alone; unitStopped (the trusted stop proof) still needs the cleanup.
-          let cleanup='NOT_RUN',cleanupCause='NONE',cleanupMs=0;
+          // F3a: the trusted stop proof (unitStopped) is the physical stop alone. The storage lock break and the readiness
+          // cleanup are reported beside it (lockBreak, cleanup, cleanupCause); a failed bookkeeping step never freezes the job.
+          let lockBreak='NOT_RUN',cleanup='NOT_RUN',cleanupCause='NONE',cleanupMs=0;
           if(stopped){
+            // F2b: only after the physical stop, so the child can no longer take or release the lock.
+            if(storageBudget)lockBreak=await breakChildLock(lastIdentity);
             const cleanupStartedAt=Date.now();
             const result=await cleanupReadiness();
             cleanupMs=boundedMs(Date.now()-cleanupStartedAt);
             cleanup=result.ok?'DONE':'FAILED';cleanupCause=result.cause;
+            if(cleanupCause==='RELEASE_LOCKED'&&lockBreak!=='ADOPTED')await latchSuspect();
           }
           return Object.freeze({unitName,launcherClosed:closed,startRegistered,
             pendingStartsExcluded:closed&&pending.code===0&&!pending.output.includes(unitName),
-            unitStopped:stopped&&cleanup==='DONE',physicalStopped:stopped,cleanup,cleanupCause,stopMs,cleanupMs,
+            unitStopped:stopped,physicalStopped:stopped,cleanup,cleanupCause,lockBreak,stopMs,cleanupMs,
             stage:stopped?'CLEANUP':'STOP',launcherCode:closeCode});
         })();
         return stopPromise;
@@ -764,7 +835,8 @@ export function createIoRuntimeLauncher(options={}){
             if(!measured&&reason===null)
               reason=measurement===null?'UNKNOWN':stopProof.unitStopped!==true?'STOP_UNCONFIRMED':'POST_EXIT_'+postExit;
             // F0 terminal stage: where the terminal stopped being measured. A stop proof that is not trusted (physical
-            // stop or readiness cleanup failed) outranks a readback failure, because it leaves the proof UNCONFIRMED.
+            // stop failed) outranks a readback failure, because it leaves the proof UNCONFIRMED. A failed readiness cleanup or lock
+            // break no longer does (F3a): it is reported in stop.cleanup and stop.lockBreak.
             // Otherwise a readback failure keeps the stage it failed in; a measured run ends in POST_EXIT.
             const stage=alreadyStopping||stopProof.unitStopped!==true?stopProof.stage:failedAt??terminalStage;
             return Object.freeze({stopProof,measured,postExit,stage,
@@ -783,12 +855,16 @@ export function createIoRuntimeLauncher(options={}){
   if(!storageBudget)return Object.freeze({spawnPrepared,...terminalConfig});
   return Object.freeze({
     ...terminalConfig,
-    /** Drain host gate without any side effect. QuantIoRuntime calls it before any ledger reservation or launch row.
-     * Drain 0 has no host gate: nothing is read. A refusal is QUANT_IO_LAUNCH_CONFIGURATION_REQUIRED with an
-     * ioDiagnostic {phase:'PRE_RESERVE', cause}. prepare() repeats the same checks as the backstop.
+    /** Pre-reserve gate. QuantIoRuntime calls it before any ledger reservation or launch row.
+     * 1. Drain host gate, only with a drain above 0 (no side effect; drain 0 reads nothing from the host).
+     * 2. Storage lock gate for every storage-backed launcher (F3b, AM-1): a dead lock is adopted (GATE mode, version 2
+     *    owners only), then a lock that cannot be reclaimed is refused (see lockGate).
+     * A refusal is QUANT_IO_LAUNCH_CONFIGURATION_REQUIRED with an ioDiagnostic {phase:'PRE_RESERVE', cause}. prepare()
+     * repeats the same checks as the backstop, with phase PREPARE.
      */
     async assertDrainHost(){
       if(terminalDrainMs>0)await assertDrainHost(host,terminalDrainMs,storageBudget.root,'PRE_RESERVE');
+      await lockGate('PRE_RESERVE');
     },
     async prepare({unitName,payload:preparedPayload}){
       if(!validUnit(unitName))throw fail('INVALID_QUANT_PROCESS_REQUEST');
@@ -811,7 +887,10 @@ export function createIoRuntimeLauncher(options={}){
           throw fail('QUANT_IO_LAUNCH_CONFIGURATION_REQUIRED');
       }else if(preparedPayload!==undefined)throw fail('QUANT_IO_LAUNCH_CONFIGURATION_REQUIRED');
       await assertIoStorageDevice(storageBudget.root,approved.device,{statter:host.stat,resolver:host.realpath});
+      // The reviewed local block device check passed for this root in this process (SB741 ruling 2).
+      deviceProven=true;
       if(terminalDrainMs>0)await assertDrainHost(host,terminalDrainMs,storageBudget.root,'PREPARE');
+      await lockGate('PREPARE');
       const pendingName='.pending-'+randomUUID();
       const reservation=await storageBudget.reserve({diskBytes:4096,tempBytes:4096,
         pendingName,purpose:'quant-io-readiness-v1'});

@@ -12,7 +12,9 @@ import {QuantPreflightService} from './quant-preflight.js';
 import {assertQuantProfileEnrollmentSchema} from './quant-profile-enrollment-migration.js';
 import {createResourceHealth,loopbackHealthProbe} from '../quant-research/resource-health.js';
 import {createSchedulerHealth} from '../quant-research/scheduler-health.js';
-import {currentCgroupGroup,prepareCgroupIo,validateIoControls} from '../quant-research/io-controls.js';
+import {assertIoStorageDevice,currentCgroupGroup,prepareCgroupIo,validateIoControls} from '../quant-research/io-controls.js';
+import {STORAGE_OTHER_BOOT_PROOF,STORAGE_LOCK_ADOPT_LABELS} from '../quant-research/storage-budget.js';
+import {setQuantIoFailStopHandler} from '../quant-research/io-runtime-launcher.js';
 import {assertQuantWorkerUnit,loadQuantRecoveryPolicy} from './quant-foundation-recovery.js';
 import {assertCapacityPolicyEvaluator,loadQuantCapacityPolicy} from './quant-capacity-policy.js';
 import {pf2ExecutableHashes} from '../quant-research/preflight-resolver.js';
@@ -60,6 +62,17 @@ if(foundation){
  if(fixedEvalEnabled&&!ioControls)throw Error('Fixed evaluation requires reviewed I/O controls');
  if(enrollmentEnabled||preflightEnabled)await assertQuantProfileEnrollmentSchema(db);
  await assertQuantStorageOwner(db,process.env.QUANT_RESEARCH_DATASET_ROOT);
+ // F2e: this worker is the one online breaker. Break a dead owner's storage lock before the first reserve (prepareCgroupIo).
+ // The other-boot proof is passed only when the reviewed local block device check of this root passes in this process.
+ if(service.storageBudget){
+  let otherBootProof;
+  if(ioControls)try{await assertIoStorageDevice(service.storageBudget.root,ioControls.device);otherBootProof=STORAGE_OTHER_BOOT_PROOF;}catch{}
+  const startupLock=await service.storageBudget.adoptDeadLock({mode:'STARTUP',...(otherBootProof?{otherBootProof}:{})});
+  console.log('Quant research storage lock at startup: '+(STORAGE_LOCK_ADOPT_LABELS.includes(startupLock.label)?startupLock.label:'FAILED'));
+  // AM-4: a failed adoption after this process wrote its own record may leave the lock owned by this live worker. Exit non-zero;
+  // systemd restarts the worker and the next start adopts the dead record.
+  if(startupLock.failStop===true)throw Error('Storage lock adoption failed and this worker may still own the lock');
+ }
  const ioIdentity=ioControls?await prepareCgroupIo(await currentCgroupGroup(),ioControls,'main',service.storageBudget):undefined;
  if(process.env.QUANT_HEALTH_DATABASE_URL)healthDb=new PostgresDatabase({connectionString:process.env.QUANT_HEALTH_DATABASE_URL,max:2});
  // A timed-out probe may finish later. Keep its read-only SQL outside the
@@ -89,3 +102,5 @@ worker.start();qr3Driver?.start();console.log('Dedicated PostgreSQL Quant resear
 let stopping=false;
 async function stop(){if(stopping)return;stopping=true;await qr3Driver?.stop();await worker.stop();await healthDb?.close();await db.close();}
 process.on('SIGTERM',stop);process.on('SIGINT',stop);
+// AM-4: an online lock break that fails while this worker may own the lock stops the worker with a non-zero exit.
+setQuantIoFailStopHandler(()=>{process.exitCode=1;setTimeout(()=>process.exit(1),60000).unref();stop().catch(()=>process.exit(1));});
