@@ -2342,6 +2342,56 @@ test('SB741 ruling 2 end to end: an owner from another boot is adopted by the ga
   await handle.stop();
 });
 
+test('SB746 ruling 4: a later prepare() that fails the device check keeps no proof from an earlier prepare()',{timeout:60000},async t=>{
+  const host=fakeHost(),fx=await lockFixture(t,host);
+  const calls=fakeAdopt(fx.budget,{label:'NOT_NEEDED'});
+  // The launcher reads the storage root through host.seams.stat at call time, so the device can change between two prepares.
+  const realStat=host.seams.stat;let mismatch=false;
+  host.seams.stat=async file=>mismatch&&file===storageRoot?{dev:4096,ino:2}:realStat(file);
+  const first=await fx.launcher.prepare({unitName});
+  assert.equal(calls.length,1);assert.equal(calls[0].mode,'GATE');assert.equal(calls[0].otherBootProof,STORAGE_OTHER_BOOT_PROOF);
+  await first.abort();
+  mismatch=true;
+  await assert.rejects(fx.launcher.prepare({unitName}),{code:'QUANT_IO_STORAGE_DEVICE_MISMATCH'});
+  // The failed prepare reached no gate; the next gate adoption carries no proof.
+  assert.equal(calls.length,1);
+  await fx.launcher.assertDrainHost();
+  assert.equal(calls.length,2);assert.equal(calls[1].mode,'GATE');assert.equal(calls[1].otherBootProof,undefined);
+  // A passing prepare restores the proof for the same launcher.
+  mismatch=false;
+  await (await fx.launcher.prepare({unitName})).abort();
+  assert.equal(calls.at(-1).otherBootProof,STORAGE_OTHER_BOOT_PROOF);
+});
+
+test('SB746 ruling 4: a fail-stop with no handler logs one AM-4 line per process; a registered handler logs none',{timeout:60000},async t=>{
+  // A fresh module instance has its own once-per-process flag and handler slot; it shares StorageBudget with this file.
+  const fresh=await import('../src/quant-research/io-runtime-launcher.js?am4-no-handler-'+randomUUID());
+  const lines=[];
+  t.mock.method(console,'error',(...args)=>{lines.push(args.join(' '));});
+  const host=fakeHost(),root=await fs.mkdtemp(path.join(os.tmpdir(),'f3-nohandler-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const budget=new StorageBudget({root,diskQuotaBytes:1<<30,tempQuotaBytes:1<<30,freeFloorBytes:0,seams:lockWorld().seams});
+  const map=file=>file===root?storageRoot:typeof file==='string'&&file.startsWith(root)?storageRoot+file.slice(root.length):file;
+  const launcher=fresh.createIoRuntimeLauncher({ioControls:controls,timeoutMs:70000,terminalDrainMs:20000,allowUnsupportedPlatformForTests:true,
+    seams:{...host.seams,stat:file=>host.seams.stat(map(file)),lstat:file=>host.seams.lstat(map(file))},storageBudget:budget});
+  fakeAdopt(budget,{label:'FAILED',failStop:true,cause:'STORAGE_LOCK_UNLOCK_FAILED'});
+  const refused=error=>error.ioDiagnostic.cause==='STORAGE_LOCK_FAILED';
+  await assert.rejects(launcher.assertDrainHost(),refused);
+  await assert.rejects(launcher.assertDrainHost(),refused);
+  assert.equal(lines.length,1);
+  assert.match(lines[0],/AM-4/);assert.match(lines[0],/no fail-stop handler is registered/);
+  // With a handler the call goes to the handler and nothing is logged, in a fresh instance whose flag is still unset.
+  const second=await import('../src/quant-research/io-runtime-launcher.js?am4-handler-'+randomUUID());
+  const asked=[];
+  second.setQuantIoFailStopHandler(()=>asked.push('stop'));
+  const withHandler=second.createIoRuntimeLauncher({ioControls:controls,timeoutMs:70000,terminalDrainMs:20000,allowUnsupportedPlatformForTests:true,
+    seams:{...host.seams,stat:file=>host.seams.stat(map(file)),lstat:file=>host.seams.lstat(map(file))},storageBudget:budget});
+  lines.length=0;
+  await assert.rejects(withHandler.assertDrainHost(),refused);
+  assert.deepEqual(asked,['stop']);
+  assert.equal(lines.length,0);
+});
+
 test('AM-6a: the frozen readback and quiescence still pass with the child\'s lock syscall pattern (rename, link, fsync, unlink)',{timeout:60000},async t=>{
   const host=fakeHost(),fx=await lockFixture(t,host,{drain:20000});
   const handle=await fx.start();

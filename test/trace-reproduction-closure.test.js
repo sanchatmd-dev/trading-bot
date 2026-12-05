@@ -174,10 +174,12 @@ test('C1 one changed byte in any listed file rotates the hash; one dropped file 
  * and the trace closure itself is unchanged (833e4c1e8eda2de2...). */
 /* Rotated by the F0 terminal-log change (2026-12-04, SB672, SB686): quant-research-foundation.js, quant-io-runtime.js and io-runtime-launcher.js changed.
  * Old to new: FOUNDATION 904395187c44a093... to 1e5ce6f6a70acbe1...; FIXED_EVAL 39c390dec437100c... to e66a31e56ad01db9.... LEGACY unchanged (a6be760ef6c72a8f...). */
+/* Rotated by the F2/F3 storage-lock adoption (2026-12-06, SB746, SB748): storage-budget.js, io-runtime-launcher.js, quant-io-runtime.js, quant-research-foundation.js and
+ * quant-research-main.js and quant-storage-retention.js changed. Old to new: FOUNDATION 1e5ce6f6a70acbe1... to 66ae7ab49e016db9...; FIXED_EVAL e66a31e56ad01db9... to adc9ed3a17e66a67.... LEGACY unchanged (a6be760ef6c72a8f...). */
 const BASE_HASHES = Object.freeze({
   LEGACY: 'a6be760ef6c72a8f8739ac43382de3d0e69fd4070697ddafd9bca012607f97f9',
-  FOUNDATION: '1e5ce6f6a70acbe1e888c646a1dbfa6c6a3eb1704ab85c681aa971348024cd7e',
-  FIXED_EVAL: 'e66a31e56ad01db9cb2b35ea9edd5cc7ab8790e169e6ff8f33f33c71baec742b'});
+  FOUNDATION: '66ae7ab49e016db9b873ddab5d9ddf4549c593a7df268be2fd3c129325dd8e42',
+  FIXED_EVAL: 'adc9ed3a17e66a6701f468940d9faa2871047914ebfd9da33d4184fd32769059'});
 const fixedEvalFormula = async () => hash(canonical({version: 'fixed-eval-closure-v1', files: Object.fromEntries(await Promise.all(FIXED_EVAL_ENGINE_FILES.map(async name => [name, hash(Buffer.from((await read(name)).toString('latin1').replaceAll('\r\n', '\n'), 'latin1'))])))}));
 
 test('C1 the engine hashes of the checkout equal the authorized candidate pins', async () => {

@@ -51,7 +51,16 @@ export function setQuantIoFailStopHandler(handler){
   if(handler!==null&&typeof handler!=='function')throw fail('QUANT_IO_LAUNCH_CONFIGURATION_REQUIRED');
   const previous=failStopHandler;failStopHandler=handler;return previous;
 }
-const requestFailStop=()=>{try{failStopHandler?.();}catch{}};
+/** One line per process when a fail-stop is requested and no handler is registered, so the missing exit never goes unseen. */
+const NO_FAIL_STOP_HANDLER_LINE='AM-4 fail-stop requested but no fail-stop handler is registered; this process keeps running';
+let noHandlerLogged=false;
+const requestFailStop=()=>{
+  if(failStopHandler===null&&!noHandlerLogged){
+    noHandlerLogged=true;
+    try{console.error(NO_FAIL_STOP_HANDLER_LINE);}catch{}
+  }
+  try{failStopHandler?.();}catch{}
+};
 const boundedMs=value=>Number.isFinite(value)?Math.min(QUANT_IO_DIAGNOSTIC_MAX_MS,Math.max(0,Math.round(value))):0;
 const CLEANUP_OK=Object.freeze({ok:true,cause:'NONE'});
 // Terminal readback failures never throw past terminate(); they select the unknown-final fallback.
@@ -867,6 +876,8 @@ export function createIoRuntimeLauncher(options={}){
       await lockGate('PRE_RESERVE');
     },
     async prepare({unitName,payload:preparedPayload}){
+      // A proof from an earlier prepare() never carries over: this call must pass the device check itself (SB746 ruling 4).
+      deviceProven=false;
       if(!validUnit(unitName))throw fail('INVALID_QUANT_PROCESS_REQUEST');
       if(protocol===PROFILE){
         if(typeof preparedPayload!=='string'||Buffer.byteLength(preparedPayload)>65536)
