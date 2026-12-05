@@ -1622,12 +1622,16 @@ test('assertDrainHost() refuses with an enum-only cause before anything is reser
   const fine=fakeHost({vmExpire:'3000\n',vmWriteback:'500\n'});
   const ok=gatedLauncher(fine,{terminalDrainMs:45000});
   assert.equal(await ok.launcher.assertDrainHost(),undefined);
-  assert.deepEqual(fine.log,['read /proc/sys/vm/dirty_expire_centisecs','read /proc/sys/vm/dirty_writeback_centisecs','statfs '+storageRoot]);
+  // SB752 ruling 1 D: the lock gate asks for a fresh device proof before its adoption and again before its read (a stat of the root each).
+  assert.deepEqual(fine.log,['read /proc/sys/vm/dirty_expire_centisecs','read /proc/sys/vm/dirty_writeback_centisecs','statfs '+storageRoot,
+    'stat '+storageRoot,'stat '+storageRoot]);
   assert.equal(ok.counts.reserve,0);assert.equal(ok.counts.spawn,0);
   // Drain 0 has no host gate: the method reads nothing, whatever the host looks like.
   const zero=fakeHost({fsType:0x58465342,vmExpire:null,vmWriteback:null,statfsError:eio});
   const idle=gatedLauncher(zero,{terminalDrainMs:0,timeoutMs:30000});
-  assert.equal(await idle.launcher.assertDrainHost(),undefined);assert.deepEqual(zero.log,[]);
+  assert.equal(await idle.launcher.assertDrainHost(),undefined);
+  // Only the two device checks of the lock gate (SB752 ruling 1 D); no sysctl, statfs or barrier read.
+  assert.deepEqual(zero.log,['stat '+storageRoot,'stat '+storageRoot]);
   // A launcher without a StorageBudget cannot drain, so it has no host gate to run.
   const bare=createIoRuntimeLauncher({ioControls:controls,allowUnsupportedPlatformForTests:true,seams:fakeHost().seams});
   assert.equal(bare.assertDrainHost,undefined);
@@ -2017,10 +2021,11 @@ async function plantLock(lock,{owner,files={}}={}){
 }
 const ageLock=async(lock,ms)=>{const when=new Date(Date.now()-ms);await fs.utimes(lock,when,when);};
 /** A drained launcher over a real StorageBudget in a temp root. The host seams see the temp root as the fake storage root. */
-async function lockFixture(t,host,{drain=20000,wrap=null}={}){
+async function lockFixture(t,host,{drain=20000,wrap=null,tune=null}={}){
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'f3-lock-'));
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const world=lockWorld();
+  tune?.(world);
   const budget=new StorageBudget({root,diskQuotaBytes:1<<30,tempQuotaBytes:1<<30,freeFloorBytes:0,seams:world.seams});
   wrap?.(budget);
   const map=file=>file===root?storageRoot:typeof file==='string'&&file.startsWith(root)?storageRoot+file.slice(root.length):file;
@@ -2194,42 +2199,121 @@ test('F2b: without a live identity (stopped before any identity read) the break 
   assert.equal(proof.cleanupCause,'RELEASE_LOCKED');
 });
 
-test('AM-4: a failStop result from the online break asks the worker to exit once; the stop proof is still trusted',{timeout:60000},async()=>{
-  await withFailStop(async calls=>{
-    const host=fakeHost();
-    const root=await fs.mkdtemp(path.join(os.tmpdir(),'f3-failstop-'));
-    try{
-      const budget=new StorageBudget({root,diskQuotaBytes:1<<30,tempQuotaBytes:1<<30,freeFloorBytes:0,seams:lockWorld().seams});
-      const map=file=>file===root?storageRoot:typeof file==='string'&&file.startsWith(root)?storageRoot+file.slice(root.length):file;
-      const launcher=createIoRuntimeLauncher({ioControls:controls,timeoutMs:70000,terminalDrainMs:20000,allowUnsupportedPlatformForTests:true,
-        seams:{...host.seams,stat:file=>host.seams.stat(map(file)),lstat:file=>host.seams.lstat(map(file))},storageBudget:budget});
-      const handle=(await launcher.prepare({unitName})).spawnPrepared();
-      await handle.ready;
-      const adopt=fakeAdopt(budget,{label:'FAILED',failStop:true,cause:'STORAGE_LOCK_UNLOCK_FAILED'});
-      assert.equal(adopt.length,0);calls.length=0;
-      const proof=(await terminateHandle(handle)).stopProof;
-      assert.equal(proof.lockBreak,'FAILED');assert.equal(proof.unitStopped,true);
-      assert.deepEqual(calls,['stop']);
-      // The gate refuses and asks too.
-      calls.length=0;host.phase='live';
-      await assert.rejects(launcher.assertDrainHost(),error=>{
-        assert.deepEqual(error.ioDiagnostic,{phase:'PRE_RESERVE',cause:'STORAGE_LOCK_FAILED'});return true;
-      });
-      assert.deepEqual(calls,['stop']);
-      // failStop false never asks.
-      calls.length=0;
-      fakeAdopt(budget,{label:'FAILED',failStop:false});
-      assert.equal(await launcher.assertDrainHost(),undefined);
-      assert.deepEqual(calls,[]);
-      // A handler that throws never breaks the stop proof.
-      setQuantIoFailStopHandler(()=>{throw Error('handler');});
-      fakeAdopt(budget,{label:'FAILED',failStop:true});
-      await assert.rejects(launcher.assertDrainHost(),error=>error.ioDiagnostic.cause==='STORAGE_LOCK_FAILED');
-      // No handler registered: nothing happens.
-      setQuantIoFailStopHandler(null);
-      await assert.rejects(launcher.assertDrainHost(),error=>error.ioDiagnostic.cause==='STORAGE_LOCK_FAILED');
-    }finally{await fs.rm(root,{recursive:true,force:true});}
-  });
+/** A fresh module instance of the launcher: its own fail-stop handler slot, once-per-process log flags and gate fail-stop flag
+ * (SB752 ruling 1 B). It shares StorageBudget with this file. Rows that raise a gate fail-stop must use one, because the flag lasts
+ * for the life of the module instance.
+ */
+const freshLauncherModule=tag=>import('../src/quant-research/io-runtime-launcher.js?'+tag+'-'+randomUUID());
+/** A drained launcher from `mod` over a real StorageBudget on a temp root, like lockFixture. */
+async function freshFixture(t,mod,{host=fakeHost(),tune=null}={}){
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'f3-fresh-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const world=lockWorld();
+  tune?.(world);
+  const budget=new StorageBudget({root,diskQuotaBytes:1<<30,tempQuotaBytes:1<<30,freeFloorBytes:0,seams:world.seams});
+  const map=file=>file===root?storageRoot:typeof file==='string'&&file.startsWith(root)?storageRoot+file.slice(root.length):file;
+  const launcher=mod.createIoRuntimeLauncher({ioControls:controls,timeoutMs:70000,terminalDrainMs:20000,allowUnsupportedPlatformForTests:true,
+    seams:{...host.seams,stat:file=>host.seams.stat(map(file)),lstat:file=>host.seams.lstat(map(file))},storageBudget:budget});
+  const start=async()=>{const handle=(await launcher.prepare({unitName})).spawnPrepared();await handle.ready;host.log.length=0;return handle;};
+  return {mod,host,root,world,budget,launcher,start,lock:path.join(root,'.storage-lock')};
+}
+const gateFailed=(phase='PRE_RESERVE')=>error=>{
+  assert.equal(error.code,'QUANT_IO_LAUNCH_CONFIGURATION_REQUIRED');
+  assert.deepEqual(error.ioDiagnostic,{phase,cause:'STORAGE_LOCK_FAILED'});return true;
+};
+
+test('AM-4: a failStop result from the online break asks the worker to exit once; the stop proof is still trusted; a GATE failStop asks too',{timeout:60000},async t=>{
+  const mod=await freshLauncherModule('am4-online'),asked=[];
+  mod.setQuantIoFailStopHandler(()=>asked.push('stop'));
+  const fx=await freshFixture(t,mod);
+  const handle=await fx.start();
+  const adopt=fakeAdopt(fx.budget,{label:'FAILED',failStop:true,cause:'STORAGE_LOCK_UNLOCK_FAILED'});
+  assert.equal(adopt.length,0);
+  const proof=(await terminateHandle(handle)).stopProof;
+  assert.equal(proof.lockBreak,'FAILED');assert.equal(proof.unitStopped,true);
+  assert.deepEqual(asked,['stop']);
+  // An online failStop raises the process flag too (SB753 ruling 2): the gate refuses without adopting or asking again.
+  asked.length=0;fx.host.phase='live';
+  const after=fakeAdopt(fx.budget,{label:'NOT_NEEDED'});
+  await assert.rejects(fx.launcher.assertDrainHost(),gateFailed());
+  assert.equal(after.length,0);assert.deepEqual(asked,[]);
+  // failStop false never asks (a second module instance: the flag of the first one is raised now).
+  const quiet=await freshLauncherModule('am4-quiet'),quietAsked=[];
+  quiet.setQuantIoFailStopHandler(()=>quietAsked.push('stop'));
+  const other=await freshFixture(t,quiet);
+  fakeAdopt(other.budget,{label:'FAILED',failStop:false});
+  assert.equal(await other.launcher.assertDrainHost(),undefined);
+  assert.deepEqual(quietAsked,[]);
+});
+
+test('SB752 B (audit gap 5): after a GATE failStop every later gate refuses STORAGE_LOCK_FAILED without adopting or asking again',{timeout:60000},async t=>{
+  const mod=await freshLauncherModule('b-gate'),asked=[];
+  mod.setQuantIoFailStopHandler(()=>asked.push('stop'));
+  const fx=await freshFixture(t,mod);
+  const calls=fakeAdopt(fx.budget,{label:'FAILED',failStop:true,cause:'STORAGE_LOCK_UNLOCK_FAILED'});
+  await assert.rejects(fx.launcher.assertDrainHost(),gateFailed());
+  assert.equal(calls.length,1);assert.deepEqual(asked,['stop']);
+  // The next job: the lock now looks fine (adoption would say NOT_NEEDED and the read finds no lock), the gate still refuses.
+  const later=fakeAdopt(fx.budget,{label:'NOT_NEEDED'});
+  await assert.rejects(fx.launcher.assertDrainHost(),gateFailed());
+  await assert.rejects(fx.launcher.assertDrainHost(),gateFailed());
+  await assert.rejects(fx.launcher.prepare({unitName}),gateFailed('PREPARE'));
+  assert.equal(later.length,0,'a raised flag refuses before any adoption');
+  assert.deepEqual(asked,['stop'],'the exit is requested once');
+  // Another launcher of the same process refuses too; the flag is process level, not per launcher.
+  const second=await freshFixture(t,mod);
+  await assert.rejects(second.launcher.assertDrainHost(),gateFailed());
+  // A failStop that is false never raises the flag.
+  const ok=await freshFixture(t,await freshLauncherModule('b-none'));
+  fakeAdopt(ok.budget,{label:'FAILED',failStop:false});
+  assert.equal(await ok.launcher.assertDrainHost(),undefined);
+  assert.equal(await ok.launcher.assertDrainHost(),undefined);
+});
+
+test('SB753 P3-2: an ONLINE_CHILD failStop raises the process flag even when the latch read fails; the next gate refuses without adopting',{timeout:60000},async t=>{
+  const mod=await freshLauncherModule('p32-online'),asked=[];
+  mod.setQuantIoFailStopHandler(()=>asked.push('stop'));
+  const fx=await freshFixture(t,mod);
+  const handle=await fx.start();
+  fx.budget.readLockState=async()=>{throw Error('latch read failed');};
+  fakeAdopt(fx.budget,{label:'FAILED',failStop:true,cause:'STORAGE_LOCK_UNLOCK_FAILED'});
+  const proof=(await terminateHandle(handle)).stopProof;
+  assert.equal(proof.lockBreak,'FAILED');assert.deepEqual(asked,['stop']);
+  fx.host.phase='live';
+  const later=fakeAdopt(fx.budget,{label:'NOT_NEEDED'});
+  await assert.rejects(fx.launcher.assertDrainHost(),gateFailed());
+  await assert.rejects(fx.launcher.prepare({unitName}),gateFailed('PREPARE'));
+  assert.equal(later.length,0,'the raised flag refuses before any adoption');
+  assert.deepEqual(asked,['stop'],'the exit is requested once');
+});
+
+test('SB752 G (audit gap 9): a throwing fail-stop handler is still called, its throw never escapes, and one closed line is logged per process',{timeout:60000},async t=>{
+  const mod=await freshLauncherModule('g-throw'),lines=[];
+  t.mock.method(console,'error',(...args)=>{lines.push(args.join(' '));});
+  let handlerCalls=0;
+  mod.setQuantIoFailStopHandler(()=>{handlerCalls++;throw Error('secret handler message /private/path');});
+  const answer=options=>options.mode==='ONLINE_CHILD'?Object.freeze({label:'FAILED',failStop:true,rootSynced:null,cause:'STORAGE_LOCK_UNLOCK_FAILED'}):
+    Object.freeze({label:'NOT_NEEDED',failStop:false,rootSynced:null,cause:null});
+  // Any failStop raises the process flag (SB753 ruling 2), so both handles start first, while no flag is up.
+  const rounds=[];
+  for(let round=1;round<=2;round++){
+    const fx=await freshFixture(t,mod);
+    rounds.push({fx,handle:await fx.start()});
+  }
+  // The gate path: the handler throws, the gate still refuses with its closed cause, and nothing escapes.
+  const gate=await freshFixture(t,mod);
+  fakeAdopt(gate.budget,{label:'FAILED',failStop:true,cause:'STORAGE_LOCK_UNLOCK_FAILED'});
+  await assert.rejects(gate.launcher.assertDrainHost(),gateFailed());
+  assert.equal(handlerCalls,1);assert.equal(lines.length,1);
+  for(const [index,{fx,handle}] of rounds.entries()) {
+    fakeAdopt(fx.budget,answer);
+    const proof=(await terminateHandle(handle)).stopProof;
+    assert.equal(proof.lockBreak,'FAILED','the throw never reaches the stop proof');assert.equal(proof.unitStopped,true);
+    assert.equal(handlerCalls,index+2,'the handler is called every time');
+  }
+  assert.equal(lines.length,1,'one line per process');
+  assert.match(lines[0],/AM-4/);assert.match(lines[0],/handler threw/);
+  assert.equal(/secret|private/.test(lines[0]),false,'closed text: no message of the handler');
 });
 
 test('F3b gate: a dead version 2 lock is adopted and the job runs; no lock passes; drain 0 still runs the lock gate and reads nothing from the host',{timeout:60000},async t=>{
@@ -2240,7 +2324,8 @@ test('F3b gate: a dead version 2 lock is adopted and the job runs; no lock passe
     host.log.length=0;
     assert.equal(await fx.launcher.assertDrainHost(),undefined);
     assert.equal(await lockExists(fx.lock),false,'adopted at the gate: '+drain);
-    if(drain===0)assert.deepEqual(host.log,[]);
+    // Only the two fresh device checks of the lock gate (SB752 ruling 1 D): no sysctl, statfs, barrier or lstat read.
+    if(drain===0)assert.deepEqual(host.log,['stat '+storageRoot,'stat '+storageRoot]);
     // prepare() keeps the backstop: it passes with the lock gone.
     await plantLock(fx.lock,{owner:lockOwnerV2()});
     const preparation=await fx.launcher.prepare({unitName});
@@ -2297,25 +2382,27 @@ test('F3b AM-1: the gate never adopts a live owner or a version 1 owner, and ado
     const original=fx.budget.adoptDeadLock.bind(fx.budget),seen=[];
     fx.budget.adoptDeadLock=async options=>{const result=await original(options);seen.push({mode:options.mode,label:result.label});return result;};
     try{await fx.launcher.assertDrainHost();}catch{}
-    assert.equal(seen.length,1,name);assert.equal(seen[0].mode,'GATE',name);
+    // A DEAD read after the first adoption repeats the GATE adoption once (SB752 ruling 1 C): a version 1 owner is read twice and never adopted.
+    assert.equal(seen.length,alive?1:2,name);
+    for(const call of seen)assert.equal(call.mode,'GATE',name);
     assert.ok(['OWNER_ALIVE','NOT_ELIGIBLE_FORM'].includes(seen[0].label),name+' '+seen[0].label);
     assert.equal((await fs.readFile(path.join(fx.lock,'owner.json'),'utf8')).includes(owner.token),true,name);
   }
 });
 
-test('SB741 ruling 2: the other-boot proof reaches the lock only after assertIoStorageDevice passed for the root in this process',{timeout:60000},async t=>{
+test('SB741 ruling 2 / SB752 D: every adoption and lock read gets the other-boot proof from a fresh assertIoStorageDevice in its own call path',{timeout:60000},async t=>{
   const host=fakeHost(),fx=await lockFixture(t,host);
   const calls=fakeAdopt(fx.budget,{label:'NOT_NEEDED'});
+  // No prepare() before: the gate itself runs the device check.
   await fx.launcher.assertDrainHost();
-  assert.equal(calls.length,1);assert.equal(calls[0].mode,'GATE');assert.equal(calls[0].otherBootProof,undefined);
+  assert.equal(calls.length,1);assert.equal(calls[0].mode,'GATE');assert.equal(calls[0].otherBootProof,STORAGE_OTHER_BOOT_PROOF);
   const handle=await fx.start();
-  // prepare() ran the device check, then its gate: the proof is passed from there on.
   assert.equal(calls.length,2);assert.equal(calls[1].otherBootProof,STORAGE_OTHER_BOOT_PROOF);
   await fx.launcher.assertDrainHost();
   assert.equal(calls[2].otherBootProof,STORAGE_OTHER_BOOT_PROOF);
   await terminateHandle(handle);
   assert.equal(calls[3].mode,'ONLINE_CHILD');assert.equal(calls[3].otherBootProof,STORAGE_OTHER_BOOT_PROOF);
-  // A failed device check never sets the proof.
+  // A failed device check never gives the proof.
   const badHost=fakeHost(),bad=await lockFixture(t,badHost);
   const badCalls=fakeAdopt(bad.budget,{label:'NOT_NEEDED'});
   const failing=createIoRuntimeLauncher({ioControls:controls,timeoutMs:70000,terminalDrainMs:20000,allowUnsupportedPlatformForTests:true,
@@ -2326,23 +2413,46 @@ test('SB741 ruling 2: the other-boot proof reaches the lock only after assertIoS
   assert.equal(badCalls.at(-1).otherBootProof,undefined);
 });
 
-test('SB741 ruling 2 end to end: an owner from another boot is adopted by the gate only with the device proof',{timeout:60000},async t=>{
+test('SB752 D (audit gap 7): a proof from an earlier prepare() is never reused: a later gate and a later child break run their own device check',{timeout:60000},async t=>{
+  const host=fakeHost(),fx=await lockFixture(t,host);
+  const calls=fakeAdopt(fx.budget,{label:'NOT_NEEDED'});
+  const realStat=host.seams.stat;let mismatch=false,rootReads=0;
+  host.seams.stat=async file=>{
+    if(file===storageRoot){rootReads++;if(mismatch)return {dev:4096,ino:2};}
+    return realStat(file);
+  };
+  const handle=await fx.start();
+  assert.equal(calls.at(-1).otherBootProof,STORAGE_OTHER_BOOT_PROOF,'prepare() passed the device check');
+  // The root moves to another device after that prepare(): the next gate and the child break must not use the old proof.
+  mismatch=true;
+  rootReads=0;
+  await fx.launcher.assertDrainHost();
+  assert.equal(calls.at(-1).mode,'GATE');assert.equal(calls.at(-1).otherBootProof,undefined);
+  assert.equal(rootReads,2,'one fresh check for the adoption and one for the lock read');
+  await terminateHandle(handle);
+  assert.equal(calls.at(-1).mode,'ONLINE_CHILD');assert.equal(calls.at(-1).otherBootProof,undefined);
+  // And back on the reviewed device the proof is there again, from a new check, with no prepare() in between.
+  mismatch=false;host.phase='live';
+  await fx.launcher.assertDrainHost();
+  assert.equal(calls.at(-1).otherBootProof,STORAGE_OTHER_BOOT_PROOF);
+});
+
+test('SB741 ruling 2 end to end: an owner from another boot is adopted by the gate only when the fresh device check passes',{timeout:60000},async t=>{
   const host=fakeHost(),fx=await lockFixture(t,host);
   await plantLock(fx.lock,{owner:lockOwnerV2({bootId:LOCK_OTHER_BOOT,pid:CHILD_PID})});
   fx.world.alive.add(CHILD_PID);
-  // No proof yet (nothing prepared): UNKNOWN, so the gate passes without touching the lock.
+  // The root is on another device: no proof, so the other boot is UNKNOWN and the gate passes without touching the lock.
+  const realStat=host.seams.stat;let mismatch=true;
+  host.seams.stat=async file=>mismatch&&file===storageRoot?{dev:4096,ino:2}:realStat(file);
   assert.equal(await fx.launcher.assertDrainHost(),undefined);
   assert.equal(await lockExists(fx.lock),true);
-  // Another launcher over the same budget, after its device check passed: the boot change is proof of death, even with a live pid.
-  await fs.rm(fx.lock,{recursive:true});
-  const handle=await fx.start();
-  await plantLock(fx.lock,{owner:lockOwnerV2({bootId:LOCK_OTHER_BOOT,pid:CHILD_PID})});
+  // On the reviewed device the boot change is proof of death, even with a live pid, and no prepare() is needed first.
+  mismatch=false;
   assert.equal(await fx.launcher.assertDrainHost(),undefined);
   assert.equal(await lockExists(fx.lock),false,'adopted with the proof');
-  await handle.stop();
 });
 
-test('SB746 ruling 4: a later prepare() that fails the device check keeps no proof from an earlier prepare()',{timeout:60000},async t=>{
+test('SB746 ruling 4: a later prepare() that fails the device check reaches no gate and the next gate passes no proof',{timeout:60000},async t=>{
   const host=fakeHost(),fx=await lockFixture(t,host);
   const calls=fakeAdopt(fx.budget,{label:'NOT_NEEDED'});
   // The launcher reads the storage root through host.seams.stat at call time, so the device can change between two prepares.
@@ -2357,7 +2467,7 @@ test('SB746 ruling 4: a later prepare() that fails the device check keeps no pro
   assert.equal(calls.length,1);
   await fx.launcher.assertDrainHost();
   assert.equal(calls.length,2);assert.equal(calls[1].mode,'GATE');assert.equal(calls[1].otherBootProof,undefined);
-  // A passing prepare restores the proof for the same launcher.
+  // A passing prepare gives the proof back.
   mismatch=false;
   await (await fx.launcher.prepare({unitName})).abort();
   assert.equal(calls.at(-1).otherBootProof,STORAGE_OTHER_BOOT_PROOF);
@@ -2390,6 +2500,154 @@ test('SB746 ruling 4: a fail-stop with no handler logs one AM-4 line per process
   await assert.rejects(withHandler.assertDrainHost(),refused);
   assert.deepEqual(asked,['stop']);
   assert.equal(lines.length,0);
+});
+
+// ---- SB752 ruling 1 (P6): gate hardening rows ----
+/** Lock world with switches: world.unsafe (lock mode 0755), world.lstatError (the lock cannot be read) and a controllable clock. */
+const gateWorld=world=>{
+  const base=world.seams.lstat;
+  world.unsafe=false;world.lstatError=false;world.now=Date.now();
+  world.seams.lstat=async file=>{
+    if(path.basename(file)!=='.storage-lock')return base(file);
+    if(world.lstatError)throw lockErrno('EIO');
+    const stat=await base(file);
+    return world.unsafe?Object.assign(Object.create(Object.getPrototypeOf(stat)),stat,{mode:(stat.mode&~0o777)|0o755}):stat;
+  };
+  world.seams.now=()=>world.now;
+};
+const staleCause=cause=>({code:'QUANT_IO_LAUNCH_CONFIGURATION_REQUIRED',ioDiagnostic:{phase:'PRE_RESERVE',cause}});
+
+test('SB752 A (audit gap 1): the latch survives every read without a token and clears only on ABSENT or another non-null token',{timeout:120000},async t=>{
+  const host=fakeHost(),fx=await lockFixture(t,host,{tune:gateWorld});
+  const handle=await fx.start();
+  await plantLock(fx.lock,{owner:lockOwnerV2()});
+  fx.world.alive.add(CHILD_PID);
+  await terminateHandle(handle);
+  host.phase='live';
+  await assert.rejects(fx.launcher.assertDrainHost(),staleCause('STORAGE_LOCK_SUSPECT'));
+  const ownerFile=path.join(fx.lock,'owner.json');
+  const original=await fs.readFile(ownerFile,'utf8');
+  const forms=[
+    ['UNPARSEABLE',async()=>{await fs.writeFile(ownerFile,'{not json');},async()=>{await fs.writeFile(ownerFile,original);}],
+    ['TOKENLESS',async()=>{await fs.unlink(ownerFile);},async()=>{await fs.writeFile(ownerFile,original);}],
+    ['UNKNOWN_ENTRIES',async()=>{await fs.writeFile(path.join(fx.lock,'stray'),'x');},async()=>{await fs.unlink(path.join(fx.lock,'stray'));}],
+    ['UNSAFE',async()=>{fx.world.unsafe=true;},async()=>{fx.world.unsafe=false;}],
+    ['UNREADABLE',async()=>{fx.world.lstatError=true;},async()=>{fx.world.lstatError=false;}]];
+  for(const [form,apply,revert] of forms){
+    await apply();
+    assert.equal((await fx.budget.readLockState()).form,form,form+' is the form under test');
+    await assert.rejects(fx.launcher.assertDrainHost(),staleCause('STORAGE_LOCK_SUSPECT'),form+': a read without a token keeps the latch');
+    await revert();
+    // The latch is still there when the same token is back.
+    await assert.rejects(fx.launcher.assertDrainHost(),staleCause('STORAGE_LOCK_SUSPECT'),form+': the same token is still latched');
+  }
+  // Another non-null token clears it; the old token is then no longer latched.
+  await fs.writeFile(ownerFile,JSON.stringify(lockOwnerV2({token:LOCK_OTHER_TOKEN})));
+  assert.equal(await fx.launcher.assertDrainHost(),undefined);
+  await fs.writeFile(ownerFile,original);
+  assert.equal(await fx.launcher.assertDrainHost(),undefined);
+});
+
+test('SB752 C (audit gap 2): a DEAD read after the GATE adoption repeats the adoption once and reads again before it refuses',{timeout:60000},async t=>{
+  // (a) The owner was alive at the adoption and died before the read.
+  {
+    const fx=await lockFixture(t,fakeHost());
+    await plantLock(fx.lock,{owner:lockOwnerV2()});fx.world.alive.add(CHILD_PID);
+    const original=fx.budget.adoptDeadLock.bind(fx.budget),seen=[];
+    fx.budget.adoptDeadLock=async options=>{const result=await original(options);seen.push(result.label);if(seen.length===1)fx.world.alive.delete(CHILD_PID);return result;};
+    assert.equal(await fx.launcher.assertDrainHost(),undefined);
+    assert.deepEqual(seen,['OWNER_ALIVE','ADOPTED']);
+    assert.equal(await lockExists(fx.lock),false);
+  }
+  // (b) Another adoption of the same worker is half done: the first call finds nothing to do and the read still shows the dead owner.
+  {
+    const fx=await lockFixture(t,fakeHost());
+    await plantLock(fx.lock,{owner:lockOwnerV2()});
+    const original=fx.budget.adoptDeadLock.bind(fx.budget),seen=[];
+    fx.budget.adoptDeadLock=async options=>{seen.push(options.mode);return seen.length===1?Object.freeze({label:'NOT_NEEDED',failStop:false,rootSynced:null,cause:null}):original(options);};
+    assert.equal(await fx.launcher.assertDrainHost(),undefined);
+    assert.deepEqual(seen,['GATE','GATE']);assert.equal(await lockExists(fx.lock),false);
+  }
+  // (c) Still DEAD after the second adoption: STALE, after exactly two adoptions and no third.
+  {
+    const fx=await lockFixture(t,fakeHost());
+    await plantLock(fx.lock,{owner:lockOwnerV2()});
+    const seen=fakeAdopt(fx.budget,{label:'NOT_NEEDED'});
+    await assert.rejects(fx.launcher.assertDrainHost(),staleCause('STORAGE_LOCK_STALE'));
+    assert.equal(seen.length,2);
+    await assert.rejects(fx.launcher.assertDrainHost(),staleCause('STORAGE_LOCK_STALE'));
+    assert.equal(seen.length,4,'two per gate, never more');
+  }
+  // (d) A failStop of the second adoption refuses STORAGE_LOCK_FAILED, asks the worker to exit and raises the process flag.
+  {
+    const mod=await freshLauncherModule('c-retry'),asked=[];
+    mod.setQuantIoFailStopHandler(()=>asked.push('stop'));
+    const fx=await freshFixture(t,mod);
+    await plantLock(fx.lock,{owner:lockOwnerV2()});
+    const seen=fakeAdopt(fx.budget,()=>seen.length===1?
+      Object.freeze({label:'NOT_NEEDED',failStop:false,rootSynced:null,cause:null}):
+      Object.freeze({label:'FAILED',failStop:true,rootSynced:null,cause:'STORAGE_LOCK_UNLOCK_FAILED'}));
+    await assert.rejects(fx.launcher.assertDrainHost(),gateFailed());
+    assert.equal(seen.length,2);assert.deepEqual(asked,['stop']);
+    await assert.rejects(fx.launcher.assertDrainHost(),gateFailed());
+    assert.equal(seen.length,2);
+  }
+  // (e) A live owner is read once: no retry.
+  {
+    const fx=await lockFixture(t,fakeHost());
+    await plantLock(fx.lock,{owner:lockOwnerV2()});fx.world.alive.add(CHILD_PID);
+    const seen=fakeAdopt(fx.budget,{label:'NOT_NEEDED'});
+    assert.equal(await fx.launcher.assertDrainHost(),undefined);
+    assert.equal(seen.length,1);
+  }
+});
+
+test('SB752 E: an UNSAFE lock older than 60 s refuses STORAGE_LOCK_SUSPECT; UNREADABLE and a young UNSAFE lock still pass',{timeout:60000},async t=>{
+  const host=fakeHost(),fx=await lockFixture(t,host,{tune:gateWorld});
+  await plantLock(fx.lock,{owner:lockOwnerV2()});
+  fx.world.alive.add(CHILD_PID);
+  fx.world.unsafe=true;
+  await ageLock(fx.lock,120000);
+  fx.world.now=Date.now();
+  assert.equal((await fx.budget.readLockState()).form,'UNSAFE');
+  await assert.rejects(fx.launcher.assertDrainHost(),staleCause('STORAGE_LOCK_SUSPECT'));
+  await assert.rejects(fx.launcher.prepare({unitName}),{ioDiagnostic:{phase:'PREPARE',cause:'STORAGE_LOCK_SUSPECT'}});
+  // Young: the normal wait applies.
+  const when=new Date();await fs.utimes(fx.lock,when,when);fx.world.now=Date.now();
+  assert.equal(await fx.launcher.assertDrainHost(),undefined);
+  // UNREADABLE has no age and no token: it passes, as UNKNOWN does.
+  fx.world.unsafe=false;fx.world.lstatError=true;
+  assert.equal((await fx.budget.readLockState()).form,'UNREADABLE');
+  assert.equal(await fx.launcher.assertDrainHost(),undefined);
+  // UNKNOWN_ENTRIES older than 60 s still refuses STALE, as built.
+  fx.world.lstatError=false;
+  await fs.writeFile(path.join(fx.lock,'stray'),'x');await ageLock(fx.lock,120000);fx.world.now=Date.now();
+  await assert.rejects(fx.launcher.assertDrainHost(),staleCause('STORAGE_LOCK_STALE'));
+});
+
+test('SB752 G (audit gap 3): the gate age rule is strictly more than 60000 ms for every aged form',{timeout:120000},async t=>{
+  // A whole second, so the directory mtime and the budget clock compare exactly.
+  const T0=Math.floor(Date.now()/1000)*1000-3600000;
+  const forms=[
+    ['token-less',fx=>plantLock(fx.lock),'STORAGE_LOCK_STALE'],
+    ['empty owner',fx=>plantLock(fx.lock,{owner:''}),'STORAGE_LOCK_STALE'],
+    ['unparseable',fx=>plantLock(fx.lock,{owner:'{not json'}),'STORAGE_LOCK_STALE'],
+    ['unknown entry',async fx=>{await plantLock(fx.lock,{owner:lockOwnerV2(),files:{stray:{}}});fx.world.alive.add(CHILD_PID);},'STORAGE_LOCK_STALE'],
+    ['adopt leftover',async fx=>{
+      await plantLock(fx.lock,{owner:lockOwnerV2(),files:{['owner.json.adopt-'+randomUUID()]:lockOwnerV2({token:LOCK_OTHER_TOKEN})}});
+      fx.world.alive.add(CHILD_PID);},'STORAGE_LOCK_STALE'],
+    ['unsafe',async fx=>{await plantLock(fx.lock,{owner:lockOwnerV2()});fx.world.alive.add(CHILD_PID);fx.world.unsafe=true;},'STORAGE_LOCK_SUSPECT']];
+  for(const [name,setup,cause] of forms){
+    const fx=await lockFixture(t,fakeHost(),{tune:gateWorld});
+    await setup(fx);
+    const when=new Date(T0);await fs.utimes(fx.lock,when,when);
+    fx.world.now=T0+60000;
+    assert.equal(await fx.launcher.assertDrainHost(),undefined,name+': exactly 60000 ms passes');
+    fx.world.now=T0+60001;
+    await assert.rejects(fx.launcher.assertDrainHost(),staleCause(cause),name+': 60001 ms refuses');
+    fx.world.now=T0+59999;
+    assert.equal(await fx.launcher.assertDrainHost(),undefined,name+': 59999 ms passes');
+  }
 });
 
 test('AM-6a: the frozen readback and quiescence still pass with the child\'s lock syscall pattern (rename, link, fsync, unlink)',{timeout:60000},async t=>{

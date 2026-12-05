@@ -1566,3 +1566,165 @@ test('kill inside release(): the record stays counted, the lock is dead, and the
   assert.deepEqual([totals.reservations,totals.reservedDiskBytes],[1,100],'counted once until offline maintenance removes it');
   assert.deepEqual(await rootNames(root),['.storage-reservations']);
 });
+
+// ---- SB752 ruling 1 (P6): F identity cache, OFFLINE null-identity owners, and the 60 s boundaries ----
+
+test('SB752 F (audit gap 12): selfIdentity caches only non-null fields and reads a null field again on the next call',async t=>{
+  const {root}=await fixture(t);
+  const reads={boot:0,ns:0,stat:0},failing={boot:true,ns:true,stat:true};
+  const budget=budgetFor(root,makeWorld(),{seams:{
+    readBootId:async()=>{reads.boot++;if(failing.boot)throw errno('EMFILE');return BOOT_A+'\n';},
+    readPidNs:async()=>{reads.ns++;if(failing.ns)throw errno('EMFILE');return NS_A;},
+    readSelfStat:async()=>{reads.stat++;if(failing.stat)throw errno('EMFILE');return selfStat(7000,'5000');}}});
+  assert.deepEqual({...await budget.selfIdentity()},{pid:7000,startTicks:null,bootId:null,pidNs:null});
+  assert.deepEqual({...await budget.selfIdentity()},{pid:7000,startTicks:null,bootId:null,pidNs:null});
+  assert.deepEqual(reads,{boot:2,ns:2,stat:2},'a null field is read again on every call');
+  failing.boot=false;
+  assert.deepEqual({...await budget.selfIdentity()},{pid:7000,startTicks:null,bootId:BOOT_A,pidNs:null});
+  failing.ns=false;failing.stat=false;
+  assert.deepEqual({...await budget.selfIdentity()},{pid:7000,startTicks:'5000',bootId:BOOT_A,pidNs:NS_A});
+  assert.deepEqual(reads,{boot:3,ns:4,stat:4},'the boot id was cached by the third call');
+  for(let call=0;call<3;call++)await budget.selfIdentity();
+  assert.deepEqual(reads,{boot:3,ns:4,stat:4},'a full identity is never read again');
+  // A lock taken before the reads recovered carries nulls; one taken after carries the full identity.
+  const lateRoot=(await fixture(t)).root;
+  failing.boot=true;failing.ns=true;failing.stat=true;
+  const late=budgetFor(lateRoot,makeWorld(),{seams:{
+    readBootId:async()=>{if(failing.boot)throw errno('EMFILE');return BOOT_A+'\n';},
+    readPidNs:async()=>{if(failing.ns)throw errno('EMFILE');return NS_A;},
+    readSelfStat:async()=>{if(failing.stat)throw errno('EMFILE');return selfStat(7000,'5000');}}});
+  const ownerOf=()=>late.locked(async()=>JSON.parse(await readFile(path.join(lateRoot,'.storage-lock','owner.json'),'utf8')));
+  assert.deepEqual([(await ownerOf()).bootId,(await ownerOf()).pidNs,(await ownerOf()).startTicks],[null,null,null]);
+  failing.boot=false;failing.ns=false;failing.stat=false;
+  const full=await ownerOf();
+  assert.deepEqual([full.bootId,full.pidNs,full.startTicks],[BOOT_A,NS_A,'5000'],'the next lock records the identity that is readable now');
+});
+
+test('SB752 F: OFFLINE reads a version 2 owner with a null boot id or pid namespace like version 1; the online modes stay UNKNOWN',async t=>{
+  const nullForms=[['both null',{bootId:null,pidNs:null}],['boot id null',{bootId:null}],['pid namespace null',{pidNs:null}],
+    ['all three null',{bootId:null,pidNs:null,startTicks:null}]];
+  for(const [name,overrides] of nullForms) {
+    // Dead pid (lstat ENOENT and kill ESRCH): adopted OFFLINE.
+    {
+      const state=await adoptFixture(t,{owner:v2Owner(overrides)});
+      const result=await state.budget.adoptDeadLock({mode:'OFFLINE'});
+      assert.deepEqual({...result},{label:'ADOPTED',failStop:false,rootSynced:true,cause:null},name);
+      assert.deepEqual(await rootNames(state.root),['.storage-reservations'],name);
+    }
+    // Online modes are unchanged, also with the device proof, whatever the pid says.
+    for(const mode of ['STARTUP','GATE']) {
+      const state=await adoptFixture(t,{owner:v2Owner(overrides)});
+      assert.equal((await state.budget.adoptDeadLock({mode,otherBootProof:STORAGE_OTHER_BOOT_PROOF})).label,'OWNER_UNKNOWN',name+' '+mode);
+      assert.equal(await lockToken(state.root),TOKEN_DEAD);
+      assert.equal((await state.budget.readLockState({otherBootProof:STORAGE_OTHER_BOOT_PROOF})).ownerState,'UNKNOWN',name+' read');
+      assert.equal(await state.budget.ownerState(v2Owner(overrides),{otherBootProof:STORAGE_OTHER_BOOT_PROOF}),'UNKNOWN',name+' public');
+    }
+    // Both pid reads are required, as for version 1.
+    const refused=[
+      ['alive in /proc',state=>state.world.alive.add(DEAD_PID),'OWNER_ALIVE'],
+      ['kill finds it while /proc hides it',state=>{state.world.alive.add(DEAD_PID);state.world.procErrors.set(DEAD_PID,'ENOENT');},'OWNER_ALIVE'],
+      ['kill EPERM',state=>{state.world.alive.add(DEAD_PID);state.world.eperm.add(DEAD_PID);},'OWNER_ALIVE'],
+      ['lstat EACCES',state=>state.world.procErrors.set(DEAD_PID,'EACCES'),'OWNER_UNKNOWN'],
+      ['kill EINVAL',state=>state.world.killErrors.set(DEAD_PID,'EINVAL'),'OWNER_UNKNOWN']];
+    for(const [reason,prepare,expected] of refused) {
+      const state=await adoptFixture(t,{owner:v2Owner(overrides)});
+      prepare(state);
+      assert.equal((await state.budget.adoptDeadLock({mode:'OFFLINE'})).label,expected,name+': '+reason);
+      assert.equal(await lockToken(state.root),TOKEN_DEAD,name+': '+reason+': the lock is as found');
+    }
+  }
+  // OFFLINE skips only the check whose OWNER field is null. A non-null owner boot id or pid namespace is checked as online: another
+  // pid namespace is UNKNOWN, another boot is UNKNOWN without the proof, also when the other field is null (SB753 ruling 2, P3-1).
+  for(const [name,overrides] of [['another pid namespace',{pidNs:NS_B}],['another boot, no proof',{bootId:BOOT_B}],
+    ['another boot, pid namespace null',{bootId:BOOT_B,pidNs:null}],['boot id null, another pid namespace',{bootId:null,pidNs:NS_B}]]) {
+    const state=await adoptFixture(t,{owner:v2Owner(overrides)});
+    assert.equal((await state.budget.adoptDeadLock({mode:'OFFLINE'})).label,'OWNER_UNKNOWN',name);
+    assert.equal(await lockToken(state.root),TOKEN_DEAD,name);
+  }
+  // (c) Our own boot id, null pid namespace, dead pid: the boot check passes, the namespace check is skipped, and the pid read adopts.
+  {
+    const state=await adoptFixture(t,{owner:v2Owner({bootId:BOOT_A,pidNs:null})});
+    assert.equal((await state.budget.adoptDeadLock({mode:'OFFLINE'})).label,'ADOPTED');
+  }
+  // Own pid first, also OFFLINE.
+  {
+    const state=await adoptFixture(t,{owner:v2Owner({pid:7000,bootId:null,pidNs:null})});
+    assert.equal((await state.budget.adoptDeadLock({mode:'OFFLINE'})).label,'OWNER_ALIVE');
+  }
+  // The repairing process may itself lack a boot id: the null owner needs none of it.
+  {
+    const state=await adoptFixture(t,{owner:v2Owner({bootId:null,pidNs:null}),worldExtra:{boot:null,pidNs:null}});
+    assert.equal((await state.budget.adoptDeadLock({mode:'OFFLINE'})).label,'ADOPTED');
+  }
+});
+
+test('SB752 F: an earlier adopter record with a null identity is judged by its pid OFFLINE only; lock-only maintenance repairs the null-identity lock',async t=>{
+  const leftover=()=>({[adoptName()]:v2Owner({pid:4002,token:TOKEN_OTHER,bootId:null,pidNs:null})});
+  for(const mode of ['STARTUP','GATE']) {
+    const state=await adoptFixture(t,{files:leftover()});
+    assert.equal((await state.budget.adoptDeadLock({mode})).label,'NOT_ELIGIBLE_FORM',mode+': an unknown writer refuses');
+  }
+  {
+    const state=await adoptFixture(t,{files:leftover()});
+    assert.equal((await state.budget.adoptDeadLock({mode:'OFFLINE'})).label,'ADOPTED','OFFLINE: the writer pid is dead');
+  }
+  {
+    const state=await adoptFixture(t,{files:leftover()});
+    state.world.alive.add(4002);
+    assert.equal((await state.budget.adoptDeadLock({mode:'OFFLINE'})).label,'NOT_ELIGIBLE_FORM','OFFLINE: a live writer refuses');
+  }
+  // The F2d lock step: a dead null-identity owner is adopted, a live one is refused, and the orphan read count is unchanged.
+  {
+    const state=await adoptFixture(t,{owner:v2Owner({bootId:null,pidNs:null})});
+    const probe=orphanProbe();
+    const result=await state.budget.maintenance(offline({lockOnly:true,orphanRead:probe}));
+    assert.deepEqual({...result},{applied:true,lockOnly:true,lock:'ADOPTED',staleReservations:0,candidates:[]});
+    assert.equal(probe.calls,3);
+    assert.equal(await pathExists(state.lock),false);
+  }
+  {
+    const state=await adoptFixture(t,{owner:v2Owner({bootId:null,pidNs:null})});
+    state.world.alive.add(DEAD_PID);
+    await assert.rejects(state.budget.maintenance(offline({lockOnly:true,orphanRead:orphanProbe()})),{code:'STORAGE_LOCK_OWNER_ALIVE'});
+    assert.equal(await lockToken(state.root),TOKEN_DEAD);
+  }
+});
+
+test('SB752 G (audit gap 3): a torn adopt leftover is old only when strictly more than 60000 ms old; a crash directory likewise',async t=>{
+  // A whole second, so the file mtime and the clock compare exactly.
+  const T0=Math.floor(Date.now()/1000)*1000-3600000;
+  const when=new Date(T0);
+  for(const [name,content] of [['empty',''],['unparseable','{"v":2,"pid"']]) {
+    const clock={now:T0};
+    const state=await adoptFixture(t,{files:{[adoptName()]:content},seams:{now:()=>clock.now}});
+    const [leftover]=(await lockEntries(state.root)).filter(entry=>/^owner\.json\.adopt-/.test(entry));
+    await utimes(path.join(state.lock,leftover),when,when);
+    clock.now=T0+60000;
+    assert.equal((await state.budget.adoptDeadLock({mode:'OFFLINE'})).label,'NOT_ELIGIBLE_FORM',name+': exactly 60000 ms is not old');
+    clock.now=T0+59999;
+    assert.equal((await state.budget.adoptDeadLock({mode:'OFFLINE'})).label,'NOT_ELIGIBLE_FORM',name+': 59999 ms is not old');
+    assert.equal(await lockToken(state.root),TOKEN_DEAD,name+': the lock is as found');
+    clock.now=T0+60001;
+    assert.equal((await state.budget.adoptDeadLock({mode:'OFFLINE'})).label,'ADOPTED',name+': 60001 ms is old');
+  }
+  // Crash directories of acquisition (new) and unlock (old): removed by the full apply only when older than 60000 ms.
+  const {root}=await fixture(t);
+  const budget=budgetFor(root,makeWorld());
+  await budget.ready();
+  const names=[`.storage-lock.new-${crypto.randomUUID()}`,`.storage-lock.old-${crypto.randomUUID()}`];
+  for(const name of names) {
+    await mkdir(path.join(root,name));
+    await writeFile(path.join(root,name,'owner.json'),'{}');
+    await utimes(path.join(root,name),when,when);
+  }
+  const run=async at=>{
+    t.mock.method(Date,'now',()=>at);
+    try {await budget.maintenance({retainedNames:[],exclusiveOffline:true,apply:true,assertExclusive:async()=>true});} finally {t.mock.restoreAll();}
+  };
+  await run(T0+60000);
+  for(const name of names)assert.equal(await pathExists(path.join(root,name)),true,name+': exactly 60000 ms is kept');
+  await run(T0+59999);
+  for(const name of names)assert.equal(await pathExists(path.join(root,name)),true,name+': 59999 ms is kept');
+  await run(T0+60001);
+  for(const name of names)assert.equal(await pathExists(path.join(root,name)),false,name+': 60001 ms is removed');
+});

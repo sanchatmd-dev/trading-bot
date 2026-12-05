@@ -87,7 +87,7 @@ function auditCallers(sources) {
   const launcher = sources[LAUNCHER] === undefined ? undefined : normalise(sources[LAUNCHER]);
   if (launcher !== undefined) {
     // The launcher reaches adoptDeadLock through one helper, and the helper is called with the two online modes only.
-    if (!launcher.includes('storageBudget.adoptDeadLock({mode,...(bind?{bind}:{}),otherBootProof:bootProof()})'))
+    if (!launcher.includes('storageBudget.adoptDeadLock({mode,...(bind?{bind}:{}),otherBootProof:await bootProof()})'))
       problems.push(LAUNCHER + ': the single launcher call form changed');
     const modes = adoptLockArguments(launcher);
     if (!sameList(modes, ["'GATE'", "'ONLINE_CHILD'"])) problems.push(LAUNCHER + ': adoptLock modes ' + JSON.stringify(modes) + ', expected GATE and ONLINE_CHILD');
@@ -114,22 +114,16 @@ function auditBootProof(sources) {
   const uses = code => count(code.replace(/import\{[^}]*\}from ?'[^']*';/g, ''), /\bSTORAGE_OTHER_BOOT_PROOF\b/g);
   if (sources[LAUNCHER] !== undefined) {
     const code = normalise(sources[LAUNCHER]);
-    if (uses(code) !== 1 || !code.includes('const bootProof=()=>deviceProven?STORAGE_OTHER_BOOT_PROOF:undefined;'))
-      problems.push(LAUNCHER + ': the proof must have one use, behind deviceProven');
-    // adoptDeadLock and the readLockState reads all take the proof from bootProof(); no other source of it exists.
-    if (count(code, /\botherBootProof:/g) !== count(code, /\botherBootProof:bootProof\(\)/g) || count(code, /\botherBootProof:/g) < 1)
-      problems.push(LAUNCHER + ': otherBootProof must be passed only through bootProof()');
-    if (count(code, /\bdeviceProven=(?!=)/g) !== 3) problems.push(LAUNCHER + ': deviceProven must be assigned exactly three times');
-    if (!code.includes('let deviceProven=false;')) problems.push(LAUNCHER + ': deviceProven must start false');
-    // true only as the statement right after the device check
-    if (count(code, /\bdeviceProven=true;/g) !== 1 || !/await assertIoStorageDevice\([^;]*\);deviceProven=true;/.test(code))
-      problems.push(LAUNCHER + ': deviceProven=true must directly follow a successful assertIoStorageDevice');
-    // and cleared at the start of prepare(), before the device check
-    const prepare = code.indexOf('async prepare(');
-    const reset = code.indexOf('deviceProven=false;', prepare);
-    const check = code.indexOf('await assertIoStorageDevice(', prepare);
-    if (prepare < 0 || reset < 0 || check < 0 || !(prepare < reset && reset < check))
-      problems.push(LAUNCHER + ': prepare() must clear deviceProven before the device check');
+    // SB752 ruling 1 D: one use of the proof label, in a helper that returns it only after a fresh, successful device check of the root,
+    // and undefined when the check fails. No flag carries a proof from an earlier call.
+    if (uses(code) !== 1 || !code.includes('const bootProof=async()=>{try{await assertIoStorageDevice(storageBudget.root,approved.device,{statter:host.stat,resolver:host.realpath});return STORAGE_OTHER_BOOT_PROOF;}catch{return undefined;}};'))
+      problems.push(LAUNCHER + ': the proof must have one use, returned only after a fresh assertIoStorageDevice, and undefined on failure');
+    // adoptDeadLock and every readLockState take the proof from `await bootProof()`; no other source of it exists.
+    const passed = count(code, /\botherBootProof:/g);
+    if (passed < 1 || passed !== count(code, /\botherBootProof:await bootProof\(\)/g))
+      problems.push(LAUNCHER + ': otherBootProof must be passed only as await bootProof()');
+    if (count(code, /\bbootProof\(/g) !== passed) problems.push(LAUNCHER + ': bootProof() must be called only where otherBootProof is passed');
+    if (count(code, /\bdeviceProven\b/g) !== 0) problems.push(LAUNCHER + ': no flag may carry the device proof (deviceProven)');
   }
   if (sources[MAIN] !== undefined) {
     const code = normalise(sources[MAIN]);
@@ -147,6 +141,23 @@ function auditBootProof(sources) {
     if (uses(code) !== 1 || !code.includes('try{await assertIoStorageDevice(root,controls.device,deviceSeams);return STORAGE_OTHER_BOOT_PROOF;}catch{return undefined;}'))
       problems.push(RETENTION + ': the proof must be returned only after assertIoStorageDevice, and undefined on failure');
   }
+  return problems;
+}
+
+/** Main's fail-stop handler (AM-4, SB752 ruling 1 G gap 10): exit code 1, an unref'd 60 s hard exit, then stop(), in that order. Returns violations. */
+function auditFailStopHandler(source) {
+  const problems = [];
+  const code = normalise(source);
+  const body = /(?<!import\{)\bsetQuantIoFailStopHandler\(\(\)=>\{([^}]*)\}\);/.exec(code)?.[1];
+  if (body === undefined) return [MAIN + ': the fail-stop handler body was not found'];
+  const exit = body.indexOf('process.exitCode=1;');
+  const timer = body.indexOf('setTimeout(()=>process.exit(1),60000).unref();');
+  const stop = body.indexOf('stop().catch(()=>process.exit(1));');
+  if (exit !== 0) problems.push(MAIN + ': the handler must set process.exitCode=1 first');
+  if (timer < 0) problems.push(MAIN + ': the handler must arm a hard exit of 60000 ms that is unref-ed');
+  if (stop < 0) problems.push(MAIN + ': the handler must call stop() and exit 1 if it rejects');
+  if (exit === 0 && timer >= 0 && stop >= 0 && !(exit < timer && timer < stop)) problems.push(MAIN + ': the hard exit must be armed before stop() runs');
+  if (body.length !== 'process.exitCode=1;setTimeout(()=>process.exit(1),60000).unref();stop().catch(()=>process.exit(1));'.length) problems.push(MAIN + ': the handler holds more than the three pinned steps');
   return problems;
 }
 
@@ -183,6 +194,12 @@ test('AM-5: worker main registers setQuantIoFailStopHandler', () => {
   assert.match(code, /setQuantIoFailStopHandler\(\(\)=>\{process\.exitCode=1;/);
 });
 
+test('AM-5 (SB752 G gap 10): main fail-stop handler sets process.exitCode=1, arms an unref-ed 60000 ms hard exit, then calls stop()', () => {
+  assert.deepEqual(auditFailStopHandler(readSource(MAIN)), []);
+  const code = normalise(readSource(MAIN));
+  assert.ok(code.includes('setQuantIoFailStopHandler(()=>{process.exitCode=1;setTimeout(()=>process.exit(1),60000).unref();stop().catch(()=>process.exit(1));});'));
+});
+
 test('AM-5 negative self-check: the matchers flag forbidden callers, modes, seams and proof uses, and ignore comments', () => {
   const real = {[LAUNCHER]: readSource(LAUNCHER), [MAIN]: readSource(MAIN), [BUDGET]: readSource(BUDGET), [RETENTION]: readSource(RETENTION), [SCRIPT]: readSource(SCRIPT)};
   assert.deepEqual([...auditCallers(real), ...auditBootProof(real)], []);
@@ -205,9 +222,37 @@ test('AM-5 negative self-check: the matchers flag forbidden callers, modes, seam
   // A proof used with no device check, or set before the check, is found.
   const unguarded = {...real, [MAIN]: real[MAIN].replace('otherBootProof=STORAGE_OTHER_BOOT_PROOF;', 'otherBootProof=STORAGE_OTHER_BOOT_PROOF;}catch{}otherBootProof=STORAGE_OTHER_BOOT_PROOF;try{')};
   assert.ok(auditBootProof(unguarded).some(problem => problem.startsWith(MAIN)));
-  const noReset = {...real, [LAUNCHER]: real[LAUNCHER].replace(/\n\s*deviceProven=false;(?=\n\s*if\(!validUnit)/, '')};
-  assert.notEqual(noReset[LAUNCHER], real[LAUNCHER]);
-  assert.ok(auditBootProof(noReset).some(problem => problem.includes('clear deviceProven')));
+  // SB752 ruling 1 D: a second use of the proof label, a direct or un-awaited proof, a carried flag, a helper without the device check
+  // and a helper that returns the proof on failure are all found.
+  const launcherWith = change => ({...real, [LAUNCHER]: change(real[LAUNCHER])});
+  const mutants = {
+    'a second use': launcherWith(text => text + ' const extra=STORAGE_OTHER_BOOT_PROOF; '),
+    'a direct proof': launcherWith(text => text.replace('otherBootProof:await bootProof()', "otherBootProof:'LOCAL_BLOCK_DEVICE'")),
+    'a proof that is not awaited': launcherWith(text => text.replace('otherBootProof:await bootProof()', 'otherBootProof:bootProof()')),
+    'a carried flag': launcherWith(text => text + ' let deviceProven=false; '),
+    'no device check': launcherWith(text => text.replace(/await assertIoStorageDevice\(storageBudget\.root[^;]*;/, '')),
+    'the proof on failure': launcherWith(text => text.replace('catch{return undefined;}', 'catch{return STORAGE_OTHER_BOOT_PROOF;}')),
+    'a bootProof() call outside a proof argument': launcherWith(text => text + ' const extra=async()=>bootProof(); ')
+  };
+  for (const [name, mutant] of Object.entries(mutants)) {
+    assert.notEqual(mutant[LAUNCHER], real[LAUNCHER], name);
+    assert.ok(auditBootProof(mutant).some(problem => problem.startsWith(LAUNCHER)), name + ' is found');
+  }
+  // The handler pins find a missing exit code, a missing or longer timer, a missing stop() and a changed order.
+  const handler = 'setTimeout(()=>process.exit(1),60000).unref();';
+  const handlerMutants = {
+    'no exit code': real[MAIN].replace('process.exitCode=1;', ''),
+    'no timer': real[MAIN].replace(handler, ''),
+    'a timer that keeps the loop alive': real[MAIN].replace('process.exit(1),60000).unref();', 'process.exit(1),60000);'),
+    'a longer timer': real[MAIN].replace('process.exit(1),60000)', 'process.exit(1),600000)'),
+    'no stop()': real[MAIN].replace('stop().catch(()=>process.exit(1));', ''),
+    'stop() before the timer': real[MAIN].replace(handler + 'stop().catch(()=>process.exit(1));', 'stop().catch(()=>process.exit(1));' + handler),
+    'an extra step': real[MAIN].replace('process.exitCode=1;', 'process.exitCode=1;console.log(1);')
+  };
+  for (const [name, source] of Object.entries(handlerMutants)) {
+    assert.notEqual(source, real[MAIN], name);
+    assert.ok(auditFailStopHandler(source).length > 0, name + ' is found');
+  }
   const lateProof = {...real, [RETENTION]: real[RETENTION].replace('return STORAGE_OTHER_BOOT_PROOF;', 'return STORAGE_OTHER_BOOT_PROOF; /* x */} catch {return STORAGE_OTHER_BOOT_PROOF;')};
   assert.ok(auditBootProof(lateProof).some(problem => problem.startsWith(RETENTION)));
   const noHandler = {...real, [MAIN]: real[MAIN].replace('setQuantIoFailStopHandler(()=>', 'noop(()=>')};
