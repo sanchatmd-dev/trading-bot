@@ -2199,8 +2199,8 @@ test('F2b: without a live identity (stopped before any identity read) the break 
   assert.equal(proof.cleanupCause,'RELEASE_LOCKED');
 });
 
-/** A fresh module instance of the launcher: its own fail-stop handler slot, once-per-process log flags and gate fail-stop flag
- * (SB752 ruling 1 B). It shares StorageBudget with this file. Rows that raise a gate fail-stop must use one, because the flag lasts
+/** A fresh module instance of the launcher: its own fail-stop handler slot, once-per-process log flags and adoption fail-stop flag
+ * (SB752 ruling 1 B). It shares StorageBudget with this file. Rows that raise any adoption failStop (GATE or ONLINE_CHILD) must use one, because the flag lasts
  * for the life of the module instance.
  */
 const freshLauncherModule=tag=>import('../src/quant-research/io-runtime-launcher.js?'+tag+'-'+randomUUID());
@@ -2222,7 +2222,7 @@ const gateFailed=(phase='PRE_RESERVE')=>error=>{
   assert.deepEqual(error.ioDiagnostic,{phase,cause:'STORAGE_LOCK_FAILED'});return true;
 };
 
-test('AM-4: a failStop result from the online break asks the worker to exit once; the stop proof is still trusted; a GATE failStop asks too',{timeout:60000},async t=>{
+test('AM-4: any adoption failStop (GATE or ONLINE_CHILD) asks the worker to exit once and raises the process flag; the stop proof is still trusted',{timeout:60000},async t=>{
   const mod=await freshLauncherModule('am4-online'),asked=[];
   mod.setQuantIoFailStopHandler(()=>asked.push('stop'));
   const fx=await freshFixture(t,mod);
@@ -2284,6 +2284,30 @@ test('SB753 P3-2: an ONLINE_CHILD failStop raises the process flag even when the
   await assert.rejects(fx.launcher.assertDrainHost(),gateFailed());
   await assert.rejects(fx.launcher.prepare({unitName}),gateFailed('PREPARE'));
   assert.equal(later.length,0,'the raised flag refuses before any adoption');
+  assert.deepEqual(asked,['stop'],'the exit is requested once');
+});
+
+test('SB754 P3-1: a failStop that lands while a gate awaits its adoption refuses that gate STORAGE_LOCK_FAILED, though its own result passes',{timeout:60000},async t=>{
+  const mod=await freshLauncherModule('p6c-inflight'),asked=[];
+  mod.setQuantIoFailStopHandler(()=>asked.push('stop'));
+  const fx=await freshFixture(t,mod);
+  const handle=await fx.start();
+  let releaseGate;
+  const held=new Promise(resolve=>{releaseGate=resolve;});
+  const calls=fakeAdopt(fx.budget,options=>options.mode==='GATE'?held:
+    Object.freeze({label:'FAILED',failStop:true,rootSynced:null,cause:'STORAGE_LOCK_UNLOCK_FAILED'}));
+  fx.host.phase='live';
+  const gate=fx.launcher.assertDrainHost();
+  const outcome=gate.then(()=>null,error=>error);
+  for(let i=0;i<200&&calls.length<1;i++)await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(calls.map(call=>call.mode),['GATE'],'gate X waits on its GATE adoption');
+  // The ONLINE_CHILD adoption of the stopped worker returns failStop on the same module while gate X is still in flight.
+  const proof=(await terminateHandle(handle)).stopProof;
+  assert.equal(proof.lockBreak,'FAILED');assert.deepEqual(asked,['stop']);
+  assert.deepEqual(calls.map(call=>call.mode),['GATE','ONLINE_CHILD']);
+  releaseGate(Object.freeze({label:'NOT_NEEDED',failStop:false,rootSynced:null,cause:null}));
+  const error=await outcome;
+  assert.ok(error,'gate X must refuse');gateFailed()(error);
   assert.deepEqual(asked,['stop'],'the exit is requested once');
 });
 

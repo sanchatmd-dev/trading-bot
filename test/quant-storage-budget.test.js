@@ -1658,6 +1658,50 @@ test('SB752 F: OFFLINE reads a version 2 owner with a null boot id or pid namesp
   }
 });
 
+test('SB754 P3-3 (1): OFFLINE, another valid boot and a null pid namespace, WITH the proof: ADOPTED and no pid is read',async t=>{
+  const state=await adoptFixture(t,{owner:v2Owner({bootId:BOOT_B,pidNs:null})});
+  state.world.alive.add(DEAD_PID);
+  const result=await state.budget.adoptDeadLock({mode:'OFFLINE',otherBootProof:STORAGE_OTHER_BOOT_PROOF});
+  assert.deepEqual({...result},{label:'ADOPTED',failStop:false,rootSynced:true,cause:null});
+  assert.deepEqual(state.world.procCalls,[],'the proc read seam is never called');
+  assert.deepEqual(state.world.killCalls,[],'the kill seam is never called');
+  assert.deepEqual(await rootNames(state.root),['.storage-reservations']);
+});
+
+test('SB754 P3-3 (2): OFFLINE, a non-null owner field while our own identity field is null: OWNER_UNKNOWN, with or without the proof',async t=>{
+  const rows=[['owner boot id, our boot id null',{bootId:BOOT_A,pidNs:null},{boot:null}],
+    ['owner boot id other, our boot id null',{bootId:BOOT_B,pidNs:null},{boot:null}],
+    ['owner pid namespace, our pid namespace null',{bootId:null,pidNs:NS_A},{pidNs:null}],
+    ['owner both, our pid namespace null',{bootId:BOOT_A,pidNs:NS_A},{pidNs:null}]];
+  for(const [name,overrides,worldExtra] of rows) {
+    for(const options of [{mode:'OFFLINE'},{mode:'OFFLINE',otherBootProof:STORAGE_OTHER_BOOT_PROOF}]) {
+      const state=await adoptFixture(t,{owner:v2Owner(overrides),worldExtra});
+      assert.equal((await state.budget.adoptDeadLock(options)).label,'OWNER_UNKNOWN',name+(options.otherBootProof?' with proof':''));
+      assert.equal(await lockToken(state.root),TOKEN_DEAD,name+': the lock is as found');
+      assert.deepEqual(state.world.procCalls,[],name+': no pid read');
+    }
+  }
+});
+
+test('SB754 P3-3 (3): OFFLINE, an owner boot id or pid namespace that is undefined (key absent, not null) is never treated as null: no adoption, no pid read',async t=>{
+  // The strict record parser refuses a version 2 record with an absent key, so the undefined field never reaches the owner check:
+  // the form is NOT_ELIGIBLE_FORM (stricter than OWNER_UNKNOWN), the lock is left as found and no pid is read.
+  const rows=[['boot id absent',{bootId:undefined}],['pid namespace absent',{pidNs:undefined}],
+    ['both absent',{bootId:undefined,pidNs:undefined}],['boot id absent, pid namespace null',{bootId:undefined,pidNs:null}],
+    ['boot id null, pid namespace absent',{bootId:null,pidNs:undefined}]];
+  for(const [name,overrides] of rows) {
+    for(const options of [{mode:'OFFLINE'},{mode:'OFFLINE',otherBootProof:STORAGE_OTHER_BOOT_PROOF}]) {
+      const state=await adoptFixture(t,{owner:v2Owner(overrides)});
+      assert.equal((await state.budget.adoptDeadLock(options)).label,'NOT_ELIGIBLE_FORM',name+(options.otherBootProof?' with proof':''));
+      assert.equal(await lockToken(state.root),TOKEN_DEAD,name+': the lock is as found');
+      assert.deepEqual(state.world.procCalls,[],name+': no pid read');
+    }
+    // The public owner check, given the parsed shape with the field undefined, is UNKNOWN too (never DEAD).
+    const state=await adoptFixture(t,{owner:v2Owner()});
+    assert.equal(await state.budget.ownerState(v2Owner(overrides),{otherBootProof:STORAGE_OTHER_BOOT_PROOF}),'UNKNOWN',name+' public');
+  }
+});
+
 test('SB752 F: an earlier adopter record with a null identity is judged by its pid OFFLINE only; lock-only maintenance repairs the null-identity lock',async t=>{
   const leftover=()=>({[adoptName()]:v2Owner({pid:4002,token:TOKEN_OTHER,bootId:null,pidNs:null})});
   for(const mode of ['STARTUP','GATE']) {

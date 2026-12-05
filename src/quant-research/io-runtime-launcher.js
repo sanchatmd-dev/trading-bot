@@ -552,8 +552,8 @@ export function createIoRuntimeLauncher(options={}){
    * an owner still DEAD (the adoption could not clear it), a token-less, unparseable or leftover form older than 60 s, an UNSAFE
    * form older than 60 s, or the latched token. ALIVE, UNKNOWN and UNREADABLE locks pass: a lock holds for milliseconds and the
    * normal 10 s wait applies. The read after the adoption never writes.
-   * SB752 ruling 1: A the latch is kept by every read without a token; B after a GATE fail-stop every later gate refuses
-   * STORAGE_LOCK_FAILED; C a read that shows a DEAD owner repeats the GATE adoption once and reads again before it refuses STALE;
+   * SB752 ruling 1: A the latch is kept by every read without a token; B after any adoption failStop (GATE or ONLINE_CHILD) every later gate refuses
+   * STORAGE_LOCK_FAILED, and a gate in flight refuses before it passes; C a read that shows a DEAD owner repeats the GATE adoption once and reads again before it refuses STALE;
    * E an UNSAFE lock older than 60 s refuses STORAGE_LOCK_SUSPECT.
    */
   const lockGate=async phase=>{
@@ -572,7 +572,11 @@ export function createIoRuntimeLauncher(options={}){
       await gateAdopt();
       state=await storageBudget.readLockState({otherBootProof:await bootProof()});
     }
-    if(state.lock==='ABSENT'){storageSuspect=null;return;}
+    if(state.lock==='ABSENT'){
+      // P6c: a fail-stop that landed while this gate was in flight refuses it, also on a passing result.
+      if(failStopRaised)refuse('STORAGE_LOCK_FAILED');
+      storageSuspect=null;return;
+    }
     // A: only another non-null token clears the latch. A read without a token (UNREADABLE, UNPARSEABLE, UNSAFE, TOKENLESS,
     // UNKNOWN_ENTRIES) keeps it.
     if(storageSuspect!==null&&typeof state.token==='string'&&state.token!==storageSuspect)storageSuspect=null;
@@ -581,6 +585,7 @@ export function createIoRuntimeLauncher(options={}){
     if(state.form==='UNSAFE'&&aged)refuse('STORAGE_LOCK_SUSPECT');
     const damaged=['TOKENLESS','UNPARSEABLE','UNKNOWN_ENTRIES'].includes(state.form)||state.leftovers>0;
     if(state.ownerState==='DEAD'||damaged&&aged)refuse('STORAGE_LOCK_STALE');
+    if(failStopRaised)refuse('STORAGE_LOCK_FAILED');
   };
   const spawnPrepared=({unitName},readiness=null,profilePayload=null)=>{
       if(!validUnit(unitName))throw fail('INVALID_QUANT_PROCESS_REQUEST');
