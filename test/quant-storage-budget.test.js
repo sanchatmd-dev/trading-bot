@@ -609,10 +609,21 @@ test('reserve writes .tmp, fsyncs, links, unlinks and fsyncs the ledger in that 
   const {root}=await fixture(t);
   const world=makeWorld();
   const calls=[];
-  const budget=budgetFor(root,world,{seams:fsSeams({calls})});
+  // The .tmp handle is a proxy of the real one that logs writeFile, sync and close into the same call log.
+  const handleCalls=[];
+  const budget=budgetFor(root,world,{seams:fsSeams({calls,hooks:{open:async(args,real)=>{
+    const handle=await real(...args);
+    if(!/\.json\.tmp$/.test(args[0]))return handle;
+    const logged=name=>async(...rest)=>{calls.push(['handle',name]);handleCalls.push(name);return handle[name](...rest);};
+    return {writeFile:logged('writeFile'),sync:logged('sync'),close:logged('close')};
+  }}})});
   const reservation=await budget.reserve({diskBytes:100,tempBytes:100,pendingName:'.pending-0de1'});
-  const ledgerCalls=calls.filter(call=>call.includes('REC.tmp')||call.includes('REC')||call.includes('LEDGER'));
+  const ledgerCalls=calls.filter(call=>call[0]!=='handle'&&(call.includes('REC.tmp')||call.includes('REC')||call.includes('LEDGER')));
   assert.deepEqual(ledgerCalls,[['open','REC.tmp'],['link','REC.tmp','REC'],['unlink','REC.tmp'],['fsyncDir','LEDGER']]);
+  // The record content is written, made durable and closed before the link gives it its final name.
+  assert.deepEqual(handleCalls,['writeFile','sync','close']);
+  const linkOrder=calls.filter(call=>call[0]==='handle'||call[0]==='link'||(call[0]==='open'&&call.includes('REC.tmp'))).map(call=>call.join(':'));
+  assert.deepEqual(linkOrder,['open:REC.tmp','handle:writeFile','handle:sync','handle:close','link:REC.tmp:REC']);
   const ledger=path.join(root,'.storage-reservations');
   const names=await readdir(ledger);
   assert.equal(names.length,1);
@@ -855,6 +866,34 @@ test('A5: a live or unknown owner is never adopted; leftovers need dead writers'
     await writeFile(path.join(lock,adoptName()),typeof leftover==='string'?leftover:JSON.stringify(leftover));
     assert.equal((await budget.adoptDeadLock({mode:'STARTUP'})).label,'NOT_ELIGIBLE_FORM',name);
     assert.equal(await lockToken(root),TOKEN_DEAD,name);
+  }
+});
+
+test('A5: a live or unknown owner gets no A6 write, no adopt record and no checkpoint (no seam call at all)',async t=>{
+  const cases=[
+    ['alive owner',world=>world.alive.add(DEAD_PID),'OWNER_ALIVE',{}],
+    ['alive owner (EPERM)',world=>{world.alive.add(DEAD_PID);world.eperm.add(DEAD_PID);},'OWNER_ALIVE',{}],
+    ['unknown owner (proc EACCES)',world=>world.procErrors.set(DEAD_PID,'EACCES'),'OWNER_UNKNOWN',{}],
+    ['unknown owner (other pid namespace)',()=>{},'OWNER_UNKNOWN',{pidNs:NS_B}]
+  ];
+  for(const mode of ['STARTUP','GATE','OFFLINE']) {
+    for(const [name,prepare,expected,ownerChange] of cases) {
+      const calls=[];
+      const state=await adoptFixture(t,{owner:v2Owner(ownerChange),seams:fsSeams({calls})});
+      prepare(state.world);
+      calls.length=0;
+      let checkpoints=0;
+      const result=await state.budget.adoptDeadLock({mode,checkpoint:async()=>{checkpoints++;}});
+      const text=`${mode}: ${name}`;
+      assert.equal(result.label,expected,text);
+      assert.equal(result.failStop,false,text);
+      // The only seam call allowed is the read of owner.json; an adopt record open, link, rename, unlink, rm or fsync would show here.
+      assert.deepEqual(calls.filter(call=>call.join(':')!=='open:owner.json'),[],text+': no write-side seam call');
+      assert.equal(calls.some(call=>call.some(item=>String(item).includes('adopt'))),false,text+': no adopt record was opened');
+      assert.equal(checkpoints,0,text+': the checkpoint comes after A5');
+      assert.deepEqual(await lockEntries(state.root),['owner.json'],text+': no adopt record was ever written');
+      assert.equal(await lockToken(state.root),TOKEN_DEAD,text);
+    }
   }
 });
 

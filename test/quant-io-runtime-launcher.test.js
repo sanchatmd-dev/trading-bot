@@ -2139,6 +2139,33 @@ test('F3c: the latch clears when the lock is gone, and a dead owner is adopted b
   assert.equal(await fx.launcher.assertDrainHost(),undefined);
 });
 
+test('F3c (audit gap 4): an ADOPTED break never latches, even when a new live holder takes the lock before the cleanup and the release fails RELEASE_LOCKED',{timeout:60000},async t=>{
+  const NEW_HOLDER_PID=4343;
+  const host=fakeHost(),fx=await lockFixture(t,host);
+  const handle=await fx.start();
+  // The online break of the dead child returns ADOPTED (the lock is free again); then a new live holder takes the lock, so the
+  // reservation release of the cleanup finds it held. The adoption is faked, so the new holder is planted in its answer.
+  const calls=fakeAdopt(fx.budget,async options=>{
+    assert.equal(options.mode,'ONLINE_CHILD');
+    await plantLock(fx.lock,{owner:lockOwnerV2({pid:NEW_HOLDER_PID,token:LOCK_OTHER_TOKEN})});
+    fx.world.alive.add(NEW_HOLDER_PID);
+    return Object.freeze({label:'ADOPTED',failStop:false,rootSynced:true,cause:null});
+  });
+  const proof=(await terminateHandle(handle)).stopProof;
+  assert.deepEqual({unitStopped:proof.unitStopped,physicalStopped:proof.physicalStopped,lockBreak:proof.lockBreak,cleanup:proof.cleanup,
+    cleanupCause:proof.cleanupCause},{unitStopped:true,physicalStopped:true,lockBreak:'ADOPTED',cleanup:'FAILED',cleanupCause:'RELEASE_LOCKED'});
+  assert.equal(calls.length,1);
+  // The next gate reads the new holder: PRESENT, ALIVE, its own token. Nothing is latched, so the gate passes.
+  host.phase='live';
+  const state=await fx.budget.readLockState({});
+  assert.deepEqual([state.lock,state.ownerState,state.token],['PRESENT','ALIVE',LOCK_OTHER_TOKEN]);
+  const later=fakeAdopt(fx.budget,{label:'NOT_NEEDED'});
+  assert.equal(await fx.launcher.assertDrainHost(),undefined,'no STORAGE_LOCK_SUSPECT for the holder that took the lock after an ADOPTED break');
+  assert.equal(await fx.launcher.assertDrainHost(),undefined,'still nothing latched');
+  assert.equal(later.length,2);
+  assert.equal((await fs.readFile(path.join(fx.lock,'owner.json'),'utf8')).includes(LOCK_OTHER_TOKEN),true,'the new holder keeps its lock');
+});
+
 test('F3a: the proof key set has lockBreak, and a launcher without a storage budget reports NOT_RUN and reads nothing',async()=>{
   const host=fakeHost();
   const handle=createIoRuntimeLauncher({ioControls:controls,allowUnsupportedPlatformForTests:true,seams:host.seams}).spawnPrepared({unitName});
@@ -2309,6 +2336,38 @@ test('SB754 P3-1: a failStop that lands while a gate awaits its adoption refuses
   const error=await outcome;
   assert.ok(error,'gate X must refuse');gateFailed()(error);
   assert.deepEqual(asked,['stop'],'the exit is requested once');
+});
+
+test('SB754 P3-1 (final pass): a failStop that lands while a gate is in flight refuses it also when the lock read shows a PRESENT live owner',{timeout:60000},async t=>{
+  const NEW_HOLDER_PID=4343;
+  const mod=await freshLauncherModule('p6c-final-pass'),asked=[];
+  mod.setQuantIoFailStopHandler(()=>asked.push('stop'));
+  const fx=await freshFixture(t,mod);
+  const handle=await fx.start();
+  let releaseGate;
+  const held=new Promise(resolve=>{releaseGate=resolve;});
+  const calls=fakeAdopt(fx.budget,options=>options.mode==='GATE'?held:
+    Object.freeze({label:'FAILED',failStop:true,rootSynced:null,cause:'STORAGE_LOCK_UNLOCK_FAILED'}));
+  fx.host.phase='live';
+  const outcome=fx.launcher.assertDrainHost().then(()=>null,error=>error);
+  for(let i=0;i<200&&calls.length<1;i++)await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(calls.map(call=>call.mode),['GATE'],'gate X waits on its GATE adoption');
+  // The ONLINE_CHILD adoption of the stopped worker returns failStop while gate X is in flight; the lock is free, so the cleanup is DONE.
+  const proof=(await terminateHandle(handle)).stopProof;
+  assert.equal(proof.lockBreak,'FAILED');assert.equal(proof.cleanup,'DONE');assert.deepEqual(asked,['stop']);
+  // Now a live holder owns the lock, so the read of gate X is PRESENT and ALIVE and every other check would pass it.
+  await plantLock(fx.lock,{owner:lockOwnerV2({pid:NEW_HOLDER_PID,token:LOCK_OTHER_TOKEN})});
+  fx.world.alive.add(NEW_HOLDER_PID);
+  releaseGate(Object.freeze({label:'NOT_NEEDED',failStop:false,rootSynced:null,cause:null}));
+  const error=await outcome;
+  assert.ok(error,'gate X must refuse at the final pass');gateFailed()(error);
+  assert.deepEqual(asked,['stop'],'the exit is requested once');
+  // Control: the same live holder passes a gate of a module whose flag is not raised.
+  const calm=await freshFixture(t,await freshLauncherModule('p6c-final-pass-calm'));
+  await plantLock(calm.lock,{owner:lockOwnerV2({pid:NEW_HOLDER_PID,token:LOCK_OTHER_TOKEN})});
+  calm.world.alive.add(NEW_HOLDER_PID);
+  fakeAdopt(calm.budget,{label:'NOT_NEEDED'});
+  assert.equal(await calm.launcher.assertDrainHost(),undefined);
 });
 
 test('SB752 G (audit gap 9): a throwing fail-stop handler is still called, its throw never escapes, and one closed line is logged per process',{timeout:60000},async t=>{
