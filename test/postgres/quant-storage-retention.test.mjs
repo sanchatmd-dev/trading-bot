@@ -3,14 +3,17 @@ import {before,after} from '../helpers/root-hook-gate.mjs';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {mkdtemp,readFile,rm,writeFile,utimes,mkdir,readdir} from 'node:fs/promises';
+import fsp from 'node:fs/promises';
+import {spawn,spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
 import {PostgresDatabase} from '../../src/postgres/db.js';
 import {installQuantGuards} from '../helpers/quant-guard-install.mjs';
 import {withFreezeInsertsPaused} from '../helpers/quant-library-fixture.mjs';
 import {migrateQuantFoundation} from '../../src/postgres/quant-foundation-migration.js';
-import {assertQuantStorageOwner,maintainQuantStorage} from '../../src/postgres/quant-storage-retention.js';
-import {StorageBudget} from '../../src/quant-research/storage-budget.js';
+import {assertQuantStorageOwner,maintainQuantStorage,quantStorageOrphanRead} from '../../src/postgres/quant-storage-retention.js';
+import {StorageBudget,STORAGE_OTHER_BOOT_PROOF} from '../../src/quant-research/storage-budget.js';
 import {DatasetStore} from '../../src/quant-research/dataset-store.js';
 import {ResearchDatasetStore} from '../../src/quant-research/research-dataset-store.js';
 import {Store} from '../../src/postgres/store.js';
@@ -214,4 +217,320 @@ test('old bound V2 artifacts survive apply while an unbound raw orphan is remove
     assert.ok(await readFile(path.join(root,f.references.raw.dataset_id,'manifest.json'),'utf8'));assert.ok(await readFile(sidecar,'utf8'));
     await assertQuantStorageOwner(db,root);
   }finally{await clearResearch();}
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// F2/F3 P3: offline lock-only repair (F2d) through maintainQuantStorage. The lock facts (/proc, boot id, kill) come from
+// StorageBudget seams and the orphan read gets fake unit, /proc and cmdline seams, so every row runs on any host.
+// Rows that read the real /proc skip on win32.
+// ---------------------------------------------------------------------------------------------------------------
+const BOOT_A='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',BOOT_B='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const NS_A='pid:[4026531836]',TOKEN_DEAD='11111111-1111-4111-8111-111111111111',DEAD_PID=4000;
+const errno=code=>Object.assign(new Error(code),{code});
+const v2Owner=(overrides={})=>({v:2,pid:DEAD_PID,createdAt:1700000000000,token:TOKEN_DEAD,startTicks:'777',bootId:BOOT_A,pidNs:NS_A,...overrides});
+const lockPath=()=>path.join(root,'.storage-lock');
+async function plantLock(owner){await mkdir(lockPath());if(owner!==undefined)await writeFile(path.join(lockPath(),'owner.json'),JSON.stringify(owner));}
+const dropLock=()=>rm(lockPath(),{recursive:true,force:true});
+async function lockImage(){
+  try{
+    const names=(await readdir(lockPath())).sort(),files={};
+    for(const name of names)files[name]=await readFile(path.join(lockPath(),name),'utf8');
+    return {names,files};
+  }catch(error){if(error.code==='ENOENT')return null;throw error;}
+}
+/** A fake POSIX world for the StorageBudget seams. world.writes lists every lock-path write call. */
+function lockWorld(extra={}){
+  const world={pid:7000,boot:BOOT_A,pidNs:NS_A,alive:new Set(),writes:[],...extra};
+  const logged=name=>async(...args)=>{world.writes.push(name);return fsp[name](...args);};
+  world.seams={
+    getpid:()=>world.pid,getuid:()=>1000,
+    readSelfStat:async()=>`${world.pid} (node) S ${Array.from({length:18},()=>'0').join(' ')} 5000 0 0`,
+    readBootId:async()=>world.boot+'\n',readPidNs:async()=>world.pidNs,
+    procLstat:async pid=>{if(world.alive.has(pid))return {};throw errno('ENOENT');},
+    kill:pid=>{if(!world.alive.has(pid))throw errno('ESRCH');return true;},
+    // The lock directory looks like a POSIX 0700 directory owned by the fake uid, whatever the host reports.
+    lstat:async filename=>{
+      const stat=await fsp.lstat(filename);
+      if(path.basename(filename)!=='.storage-lock')return stat;
+      return Object.assign(Object.create(Object.getPrototypeOf(stat)),stat,{uid:1000,mode:(stat.mode&~0o777)|0o700});
+    },
+    sleep:async()=>{},
+    mkdir:logged('mkdir'),rename:logged('rename'),link:logged('link'),unlink:logged('unlink'),rm:logged('rm'),rmdir:logged('rmdir')
+  };
+  return world;
+}
+const lockBudget=world=>new StorageBudget({root,diskQuotaBytes:3*1024*1024,tempQuotaBytes:3*1024*1024,freeFloorBytes:0,seams:world.seams});
+/** Fake unit list, /proc listing and cmdline reads. procs maps a pid text to a cmdline text, a Buffer or an Error. */
+function orphanWorld({units='',procs={},listError=false,pid=7000,onList}={}){
+  const world={listCalls:0,unitsCalls:0,pid};
+  world.seams={pid,
+    units:async()=>{world.unitsCalls++;if(units instanceof Error)throw units;return units;},
+    listProc:async()=>{world.listCalls++;if(listError)throw errno('EACCES');if(onList)onList(world);return ['self','1',...Object.keys(procs)];},
+    readCmdline:async entry=>{const value=procs[entry];if(value instanceof Error)throw value;return Buffer.isBuffer(value)?value:Buffer.from(value??'');}};
+  return world;
+}
+const withJobs=jobs=>({...offline,manager:{...offline.manager,jobs:async()=>jobs}});
+const repair=(world,orphans,extra={})=>maintainQuantStorage({db,budget:lockBudget(world),apply:true,recoverStaleLock:true,lockOnly:true,
+  ...offline,orphanSeams:orphans.seams,...extra});
+const ioControlsFixture={version:'quant-io-v1',device:'8:0',devicePath:'/dev/sda',
+  main:{readBytesPerSecond:1048576,writeBytesPerSecond:1048576},evaluator:{readBytesPerSecond:1048576,writeBytesPerSecond:1048576}};
+// Device 8:1 is a partition of the reviewed device 8:0; 9:1 sits on another disk.
+const deviceSeams=(dev=2049)=>({statter:async()=>({dev}),resolver:async location=>{
+  const table={'/sys/dev/block/8:1':'/sys/devices/pci0/block/sda/sda1','/sys/dev/block/8:0':'/sys/devices/pci0/block/sda','/sys/dev/block/9:1':'/sys/devices/pci0/block/sdb/sdb1'};
+  if(table[location])return table[location];throw errno('ENOENT');}});
+function spyDb(log={sql:[],connects:0}){
+  const proxy={pool:{connect:async()=>{
+    log.connects++;
+    const client=await db.pool.connect(),run=client.query.bind(client),release=client.release.bind(client);
+    client.query=(sql,params)=>{log.sql.push(String(sql));return run(sql,params);};
+    client.release=(...args)=>{client.query=run;client.release=release;return release(...args);};
+    return client;
+  }}};
+  return {proxy,log};
+}
+const spyBudget=()=>{const spy={root,calls:[],maintenance:async options=>{spy.calls.push(options);return {applied:true,lockOnly:options.lockOnly===true,lock:'ABSENT',staleReservations:0,candidates:[]};}};return spy;};
+const dsMetadata={version:'spot-dataset-v1',venue:'binance-global',market:'SPOT',symbol:'BTCUSDT',timeframe:'1',start_time:60000,end_time:180000,warmup_bars:0,total_bars:2,cutoff:180000,source:'binance-spot-klines-v1'};
+const dsBars=[60000,120000].map(time=>({time,open:'100',high:'102',low:'99',close:'101',volume:'1'}));
+
+test('lock-only repair adopts a dead version 2 owner, reads the orphans three times and deletes no artifact (F2d, M-F2-24)',async()=>{
+  const store=new DatasetStore({root,storageBudget:budget}),old=new Date(Date.now()-3*86400000);
+  const orphan=(await store.publish({...dsMetadata,cutoff:300000},dsBars)).dataset_id;
+  for(const file of ['manifest.json','chunk-00000.jsonl'])await utimes(path.join(root,orphan,file),old,old);
+  await utimes(path.join(root,orphan),old,old);
+  const dry=await maintainQuantStorage({db,budget,...offline});
+  assert.ok(dry.candidates.some(item=>item.name===orphan),'the aged orphan is a deletion candidate of the full pass');
+  await plantLock(v2Owner());
+  const world=lockWorld(),orphans=orphanWorld(),before=(await readdir(root)).filter(name=>name!=='.storage-lock').sort();
+  try{
+    const result=await repair(world,orphans);
+    assert.deepEqual(result,{applied:true,lockOnly:true,lock:'ADOPTED',staleReservations:0,candidates:[]});
+    assert.equal(orphans.listCalls,3,'twice before the effect and once after');assert.equal(orphans.unitsCalls,3);
+    assert.equal(await lockImage(),null);
+    assert.deepEqual((await readdir(root)).sort(),before,'only the lock went');
+    assert.ok(await readFile(path.join(root,orphan,'manifest.json'),'utf8'),'lock-only never falls through into the full pass');
+  }finally{await dropLock();await rm(path.join(root,orphan),{recursive:true,force:true});}
+});
+
+test('lock-only repair returns ABSENT for no lock after one orphan read',async()=>{
+  const world=lockWorld(),orphans=orphanWorld();
+  assert.deepEqual(await repair(world,orphans),{applied:true,lockOnly:true,lock:'ABSENT',staleReservations:0,candidates:[]});
+  assert.equal(orphans.listCalls,1);assert.deepEqual(world.writes,[]);
+});
+
+test('lock-only repair with the runtime lock held refuses RECOVERY_RUNTIME_ACTIVE and reads nothing',async()=>{
+  await plantLock(v2Owner());
+  const world=lockWorld(),orphans=orphanWorld(),before=await lockImage(),runtime=new PostgresDatabase({connectionString:url.toString()});
+  try{
+    await runtime.runtimeLock();
+    await assert.rejects(repair(world,orphans),{code:'RECOVERY_RUNTIME_ACTIVE'});
+    assert.equal(orphans.listCalls,0);assert.deepEqual(world.writes,[]);assert.deepEqual(await lockImage(),before);
+  }finally{await runtime.close();await dropLock();}
+});
+
+test('lock-only repair refuses a live orphan signal and writes no lock change (M-F2-26, M-F2-27)',async()=>{
+  const unitRow='robot-quant-x.service loaded active running robot quant child';
+  const cases=[
+    ['loaded unit row',{units:unitRow},{},'STORAGE_LOCK_OWNER_ALIVE'],
+    ['robot-quant- job row',{},{jobs:'12 robot-quant-y.service start running\n1 jobs listed.'},'STORAGE_LOCK_OWNER_ALIVE'],
+    ['io-profile-worker.js argv',{procs:{'4242':'node\0/opt/robot/src/io-profile-worker.js\0--job'}},{},'STORAGE_LOCK_OWNER_ALIVE'],
+    ['capped cmdline',{procs:{'4242':Buffer.alloc(4096,0x61)}},{},'STORAGE_MAINTENANCE_GUARD'],
+    ['unit list failure',{units:errno('RECOVERY_COMMAND_FAILED')},{},'STORAGE_MAINTENANCE_GUARD'],
+    ['unlistable /proc',{listError:true},{},'STORAGE_MAINTENANCE_GUARD'],
+    ['unreadable cmdline',{procs:{'4242':errno('EACCES')}},{},'STORAGE_MAINTENANCE_GUARD']
+  ];
+  for(const [name,orphanOptions,guard,code] of cases){
+    await plantLock(v2Owner());
+    const world=lockWorld(),orphans=orphanWorld(orphanOptions),before=await lockImage();
+    try{
+      await assert.rejects(repair(world,orphans,{...withJobs(guard.jobs??'')}),{code},name);
+      assert.deepEqual(world.writes,[],name);assert.deepEqual(await lockImage(),before,name);
+    }finally{await dropLock();}
+  }
+  // A hit that shows up only on the second read, still before the first effect.
+  await plantLock(v2Owner());
+  const world=lockWorld(),procs={},orphans=orphanWorld({procs,onList:state=>{if(state.listCalls===2)procs['4242']='python3\0io_runtime_probe.py';}}),before=await lockImage();
+  try{
+    await assert.rejects(repair(world,orphans),{code:'STORAGE_LOCK_OWNER_ALIVE'});
+    assert.equal(orphans.listCalls,2);assert.deepEqual(world.writes,[]);assert.deepEqual(await lockImage(),before);
+  }finally{await dropLock();}
+});
+
+test('orphan read matches the reviewed argv names and module, skips this process and fails closed',async()=>{
+  const manager={jobs:async()=>''};
+  const read=(options,orphanOptions={})=>quantStorageOrphanRead({manager,...orphanWorld(options).seams,...orphanOptions})();
+  const maintenanceArgv='node\0/opt/robot/scripts/quant-storage-maintenance.mjs\0--offline\0--apply';
+  await read({procs:{'7000':maintenanceArgv},pid:7000});
+  await assert.rejects(read({procs:{'7001':maintenanceArgv},pid:7000}),{code:'STORAGE_LOCK_OWNER_ALIVE'});
+  await assert.rejects(read({procs:{'7000':'node\0io-profile-worker.js'},pid:7000}),{code:'STORAGE_LOCK_OWNER_ALIVE'},'own pid is skipped for the maintenance script only');
+  for(const argv of ['node\0io-profile-worker.js','node\0/a/b/io-profile-worker.js','python3\0/x/io_runtime_probe.py','node\0measure-d6-prepare-begin.mjs\0--x',
+    'python3\0-m\0quant_lab.tests.quant_process_probe\0--serve','sh\0-c\0true\0/y/quant-storage-maintenance.mjs'])
+    await assert.rejects(read({procs:{'4242':argv}}),{code:'STORAGE_LOCK_OWNER_ALIVE'},argv);
+  for(const argv of ['','node\0io-profile-worker.js.bak','node\0my-io-profile-worker.js','python3\0-m\0quant_lab.tests.quant_process_probe2','node\0-e\0io-profile-worker.js --x'])
+    await read({procs:{'4242':argv}});
+  await read({procs:{'4242':errno('ENOENT'),'4243':errno('ESRCH')}});
+  await assert.rejects(read({procs:{'4242':errno('EIO')}}),{code:'STORAGE_MAINTENANCE_GUARD'});
+  await assert.rejects(read({procs:{'4242':Buffer.alloc(4096,0x61)}}),{code:'STORAGE_MAINTENANCE_GUARD'},'a read that reaches the 4096 byte cap refuses');
+  await read({procs:{'4242':Buffer.alloc(4095,0x61)}});
+  await read({procs:{'4242':Buffer.concat([Buffer.alloc(4000,0x61),Buffer.from('\0')])}});
+  await assert.rejects(read({units:' robot-quant-x.service loaded\n'}),{code:'STORAGE_LOCK_OWNER_ALIVE'});
+  await assert.rejects(read({units:errno('RECOVERY_COMMAND_TIMEOUT')}),{code:'STORAGE_MAINTENANCE_GUARD'});
+  await assert.rejects(read({listError:true}),{code:'STORAGE_MAINTENANCE_GUARD'});
+  await assert.rejects(quantStorageOrphanRead({manager:{jobs:async()=>'1 robot-quant-z.service start'},...orphanWorld().seams})(),{code:'STORAGE_LOCK_OWNER_ALIVE'});
+  await assert.rejects(quantStorageOrphanRead({manager:{jobs:async()=>{throw errno('RECOVERY_COMMAND_FAILED');}},...orphanWorld().seams})(),{code:'STORAGE_MAINTENANCE_GUARD'});
+  await assert.rejects(quantStorageOrphanRead({manager:{},...orphanWorld().seams})(),{code:'STORAGE_MAINTENANCE_GUARD'});
+});
+
+test('lock-only repair runs no reference query; the full pass does (O-F2-3, M-F2-24)',async()=>{
+  const lockOnly=spyDb(),full=spyDb(),referenceTable=/quant_jobs|quant_foundation_jobs|quant_research_chunks|quant_job_steps/;
+  const spy=spyBudget();
+  await maintainQuantStorage({db:lockOnly.proxy,budget:spy,apply:true,recoverStaleLock:true,lockOnly:true,...offline,orphanSeams:orphanWorld().seams});
+  assert.ok(lockOnly.log.sql.some(sql=>/schema_version/.test(sql)),'the schema check stays');
+  assert.ok(lockOnly.log.sql.some(sql=>/quant_storage_namespace/.test(sql)),'the owner binding check stays');
+  assert.deepEqual(lockOnly.log.sql.filter(sql=>referenceTable.test(sql)),[]);
+  await maintainQuantStorage({db:full.proxy,budget:spyBudget(),...offline});
+  assert.ok(full.log.sql.some(sql=>referenceTable.test(sql)),'control: the full pass runs the reference scan');
+});
+
+test('lock-only repair passes the exact maintenance contract and keeps the schema and owner checks',async()=>{
+  const spy=spyBudget(),probe=async()=>{};
+  const result=await maintainQuantStorage({db,budget:spy,apply:true,recoverStaleLock:true,lockOnly:true,allowTokenless:true,orphanRead:probe,...offline});
+  assert.deepEqual(result,{applied:true,lockOnly:true,lock:'ABSENT',staleReservations:0,candidates:[]});
+  assert.equal(spy.calls.length,1);
+  const [options]=spy.calls;
+  assert.deepEqual(Object.keys(options).sort(),['allowTokenless','apply','assertExclusive','exclusiveOffline','lockOnly','orphanRead','recoverStaleLock','retainedNames']);
+  assert.deepEqual([options.lockOnly,options.recoverStaleLock,options.apply,options.exclusiveOffline,options.allowTokenless],[true,true,true,true,true]);
+  assert.deepEqual(options.retainedNames,[]);assert.equal(options.orphanRead,probe);assert.equal(typeof options.assertExclusive,'function');
+  const guarded=spyBudget(),orphanProbe=async()=>assert.fail('the orphan read must not run');
+  const marker=path.join(root,'.database-owner.json'),original=await readFile(marker,'utf8');
+  await writeFile(marker,original.replace(/"database_hash":"[a-f0-9]+"/,'"database_hash":"'+'d'.repeat(64)+'"'));
+  try{await assert.rejects(maintainQuantStorage({db,budget:guarded,apply:true,recoverStaleLock:true,lockOnly:true,orphanRead:orphanProbe,...offline}),{code:'STORAGE_DATABASE_BINDING_MISMATCH'});}
+  finally{await writeFile(marker,original);}
+  assert.deepEqual(guarded.calls,[]);
+});
+
+test('lock-only flags are checked in the library before any database use (M-F2-25)',async()=>{
+  const bad=[{lockOnly:true,apply:true},{lockOnly:true,recoverStaleLock:true},{lockOnly:true},{allowTokenless:true},{allowTokenless:true,apply:true,recoverStaleLock:true}];
+  for(const options of bad){
+    const spy=spyDb(),budgetSpy=spyBudget();
+    await assert.rejects(maintainQuantStorage({db:spy.proxy,budget:budgetSpy,...offline,...options}),{code:'STORAGE_MAINTENANCE_GUARD'},JSON.stringify(options));
+    assert.equal(spy.log.connects,0);assert.deepEqual(budgetSpy.calls,[]);
+  }
+  const spy=spyDb();
+  await assert.rejects(maintainQuantStorage({db:spy.proxy,budget:spyBudget(),apply:true,recoverStaleLock:true,lockOnly:true,ioControls:{version:'quant-io-v1'},...offline}),{code:'QUANT_IO_CONTROLS_REQUIRED'});
+  assert.equal(spy.log.connects,0);
+});
+
+test('token-less lock needs allowTokenless; a parse failure refuses before any lock write (F2d)',async()=>{
+  for(const forms of [{},{owner:true}]){
+    await mkdir(lockPath());if(forms.owner)await writeFile(path.join(lockPath(),'owner.json'),'');
+    const world=lockWorld(),orphans=orphanWorld(),before=await lockImage();
+    try{
+      await assert.rejects(repair(world,orphans),{code:'STORAGE_LOCK_TOKENLESS'});
+      assert.deepEqual(world.writes,[]);assert.deepEqual(await lockImage(),before);
+      assert.deepEqual(await repair(world,orphans,{allowTokenless:true}),{applied:true,lockOnly:true,lock:'TOKENLESS_REMOVED',staleReservations:0,candidates:[]});
+      assert.equal(await lockImage(),null);
+    }finally{await dropLock();}
+  }
+  const ledger=path.join(root,'.storage-reservations');await mkdir(ledger,{recursive:true});
+  for(const [name,content] of [['aaaaaaaa-0000-4000-8000-000000000001.json','{'],['notes.txt','x']]){
+    const record=path.join(ledger,name);await writeFile(record,content);await plantLock(v2Owner());
+    const world=lockWorld(),orphans=orphanWorld(),before=await lockImage();
+    try{
+      await assert.rejects(repair(world,orphans),{code:'STORAGE_ACCOUNTING_FAILED'},name);
+      assert.deepEqual(world.writes,[],name);assert.deepEqual(await lockImage(),before,name);
+    }finally{await dropLock();await rm(record,{force:true});}
+  }
+});
+
+test('the other-boot proof reaches the repair only after the device check passes (SB747 ruling 6)',async()=>{
+  // Library level: what maintenance receives.
+  const proofOf=async options=>{const spy=spyBudget();await maintainQuantStorage({db,budget:spy,orphanSeams:orphanWorld().seams,...offline,...options});return spy.calls[0];};
+  const lockOnly={apply:true,recoverStaleLock:true,lockOnly:true};
+  assert.equal('otherBootProof' in await proofOf(lockOnly),false,'no ioControls, no proof');
+  assert.equal('otherBootProof' in await proofOf({...lockOnly,ioControls:{...ioControlsFixture,device:'4095:0'}}),false,'the real device check cannot pass for an unknown device');
+  assert.equal('otherBootProof' in await proofOf({...lockOnly,ioControls:ioControlsFixture,deviceSeams:deviceSeams(0x901)}),false,'another disk gives no proof');
+  assert.equal('otherBootProof' in await proofOf({...lockOnly,ioControls:ioControlsFixture,deviceSeams:{statter:async()=>{throw errno('ENOENT');},resolver:async()=>'/x'}}),false,'a failing check gives no proof');
+  assert.equal((await proofOf({...lockOnly,ioControls:ioControlsFixture,deviceSeams:deviceSeams()})).otherBootProof,STORAGE_OTHER_BOOT_PROOF);
+  // Without lockOnly the proof and the orphan read go only with recoverStaleLock, and nothing else changes.
+  const pass=deviceSeams();
+  const full=await proofOf({apply:true,recoverStaleLock:true,ioControls:ioControlsFixture,deviceSeams:pass});
+  assert.deepEqual([full.otherBootProof,typeof full.orphanRead,full.lockOnly,full.recoverStaleLock],[STORAGE_OTHER_BOOT_PROOF,'function',undefined,true]);
+  const plain=await proofOf({apply:true,ioControls:ioControlsFixture,deviceSeams:pass});
+  assert.deepEqual(Object.keys(plain).sort(),['apply','assertExclusive','exclusiveOffline','recoverStaleLock','retainedNames']);
+  // End to end: an owner from another boot.
+  const cases=[
+    ['no ioControls',{},false],
+    ['failing device check',{ioControls:ioControlsFixture,deviceSeams:{statter:async()=>{throw errno('EIO');},resolver:async()=>'/x'}},false],
+    ['device on another disk',{ioControls:ioControlsFixture,deviceSeams:deviceSeams(0x901)},false],
+    ['passing device check',{ioControls:ioControlsFixture,deviceSeams:deviceSeams()},true]
+  ];
+  for(const [name,extra,adopted] of cases){
+    await plantLock(v2Owner({bootId:BOOT_B,pid:DEAD_PID}));
+    const world=lockWorld({alive:new Set([DEAD_PID])}),orphans=orphanWorld(),before=await lockImage();
+    try{
+      if(adopted)assert.equal((await repair(world,orphans,extra)).lock,'ADOPTED',name);
+      else{
+        await assert.rejects(repair(world,orphans,extra),{code:'STORAGE_LOCK_OWNER_ALIVE'},name);
+        assert.deepEqual(world.writes,[],name);assert.deepEqual(await lockImage(),before,name);
+      }
+    }finally{await dropLock();}
+  }
+  // A same-boot dead owner needs no proof.
+  await plantLock(v2Owner());
+  try{assert.equal((await repair(lockWorld(),orphanWorld())).lock,'ADOPTED');}finally{await dropLock();}
+});
+
+test('maintenance script refuses bad flag combinations before any database use (M-F2-25)',async()=>{
+  const script=fileURLToPath(new URL('../../scripts/quant-storage-maintenance.mjs',import.meta.url));
+  const env={...process.env};
+  for(const key of Object.keys(env))if(/^(?:DATABASE_URL|TEST_DATABASE_URL|PG|QUANT_)/.test(key))delete env[key];
+  const run=(flags,extraEnv={})=>spawnSync(process.execPath,[script,...flags],{env:{...env,...extraEnv},encoding:'utf8',timeout:30000,windowsHide:true});
+  const refused=(flags,message,extraEnv)=>{
+    const result=run(flags,extraEnv);
+    assert.notEqual(result.status,0,flags.join(' '));assert.match(result.stderr,message,flags.join(' '));
+    assert.doesNotMatch(result.stderr,/DATABASE_URL is required/,'refused before any database object exists: '+flags.join(' '));
+  };
+  refused(['--lock-only'],/Offline maintenance requires --offline/);
+  refused(['--lock-only','--apply','--recover-stale-lock'],/Offline maintenance requires --offline/);
+  refused(['--offline','--lock-only'],/Lock-only repair requires/);
+  refused(['--offline','--apply','--lock-only'],/Lock-only repair requires/);
+  refused(['--offline','--recover-stale-lock','--lock-only'],/requires --apply/);
+  refused(['--allow-tokenless'],/Offline maintenance requires --offline/);
+  refused(['--offline','--apply','--recover-stale-lock','--allow-tokenless'],/Token-less lock removal requires --lock-only/);
+  refused(['--offline','--allow-tokenless'],/Token-less lock removal requires --lock-only/);
+  refused(['--offline','--apply','--recover-stale-lock','--lock-only','--force'],/Offline maintenance requires --offline/);
+  refused(['--apply'],/Offline maintenance requires --offline/);
+  // The accepted combinations get past the flag rules and stop at the missing environment.
+  for(const flags of [['--offline','--apply','--recover-stale-lock','--lock-only'],['--offline','--apply','--recover-stale-lock','--lock-only','--allow-tokenless'],['--offline']])
+    refused(flags,/QUANT_STORAGE_LIMITS_FILE and QUANT_RESEARCH_DATASET_ROOT required/);
+  // Reviewed I/O controls are validated before the database object is built.
+  const folder=await mkdtemp(path.join(os.tmpdir(),'quant-maint-flags-'));
+  try{
+    const limits=path.join(folder,'limits.json'),controls=path.join(folder,'controls.json');
+    await writeFile(limits,JSON.stringify({diskQuotaBytes:1048576,tempQuotaBytes:1048576,freeFloorBytes:0}));
+    const environment={QUANT_STORAGE_LIMITS_FILE:limits,QUANT_RESEARCH_DATASET_ROOT:folder,QUANT_IO_CONTROLS_FILE:controls};
+    const flags=['--offline','--apply','--recover-stale-lock','--lock-only'];
+    await writeFile(controls,JSON.stringify({version:'quant-io-v1'}));
+    refused(flags,/QUANT_IO_CONTROLS_REQUIRED/,environment);
+    await writeFile(controls,JSON.stringify(ioControlsFixture));
+    const result=run(flags,environment);
+    assert.notEqual(result.status,0);assert.match(result.stderr,/DATABASE_URL is required/,'valid controls pass; the next step is the database object');
+  }finally{await rm(folder,{recursive:true,force:true});}
+});
+
+test('orphan read reads the real /proc and refuses a live reviewed argv and a capped cmdline',{skip:process.platform==='win32'},async t=>{
+  const manager={jobs:async()=>''},units=async()=>'';
+  try{await quantStorageOrphanRead({manager,units})();}catch(error){
+    if(error.code==='STORAGE_MAINTENANCE_GUARD'){t.skip('this host has a process with a cmdline at the 4096 byte cap');return;}
+    throw error;
+  }
+  const start=argument=>new Promise((resolve,reject)=>{
+    const child=spawn(process.execPath,['-e',"process.stdout.write('ready');setTimeout(()=>{},30000)",argument],{stdio:['ignore','pipe','ignore']});
+    child.once('error',reject);child.stdout.once('data',()=>resolve(child));
+  });
+  const hit=await start('io-profile-worker.js');
+  try{await assert.rejects(quantStorageOrphanRead({manager,units})(),{code:'STORAGE_LOCK_OWNER_ALIVE'});}finally{hit.kill('SIGKILL');}
+  const capped=await start('x'.repeat(6000));
+  try{await assert.rejects(quantStorageOrphanRead({manager,units})(),{code:'STORAGE_MAINTENANCE_GUARD'});}finally{capped.kill('SIGKILL');}
+  await quantStorageOrphanRead({manager,units})();
 });
