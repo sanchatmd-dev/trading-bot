@@ -352,12 +352,15 @@ test('the worker entry point breaks a dead storage lock at start-up, after the s
  const code=fs.readFileSync(new URL('../src/postgres/quant-research-main.js',import.meta.url),'utf8')
   .split('\n').filter(line=>!line.trim().startsWith('//')).join('\n');
  const at=text=>{const index=code.indexOf(text);assert.ok(index>=0,text);return index;};
- const owner=at('await assertQuantStorageOwner(db,'),device=at('await assertIoStorageDevice(service.storageBudget.root,ioControls.device)'),
+ const unit=at('if(foundation)await assertQuantWorkerUnit('),owner=at('await assertQuantStorageOwner(db,'),device=at('await assertIoStorageDevice(service.storageBudget.root,ioControls.device)'),
   proof=at('otherBootProof=STORAGE_OTHER_BOOT_PROOF'),adopt=at("adoptDeadLock({mode:'STARTUP'"),line=at('storage lock at startup'),
   stop=at('startupLock.failStop===true)throw'),cgroup=at('await prepareCgroupIo(');
- assert.ok(owner<device&&device<proof&&proof<adopt&&adopt<line&&line<stop&&stop<cgroup,'order');
+ assert.ok(unit<owner&&owner<device&&device<proof&&proof<adopt&&adopt<line&&line<stop&&stop<cgroup,'order');
  // The proof is set only inside the successful device check, and never without I/O controls.
  assert.ok(code.includes('if(ioControls)try{await assertIoStorageDevice(service.storageBudget.root,ioControls.device);otherBootProof=STORAGE_OTHER_BOOT_PROOF;}catch{}'));
+ // The worker unit check is unconditional in foundation mode, and runs before any F2e step (a disabled guard changes this text).
+ assert.equal(code.split('assertQuantWorkerUnit(').length,2,'one call site of the unit check');
+ assert.equal(code.split('if(foundation)await assertQuantWorkerUnit(process.env.QUANT_WORKER_UNIT,').length,2,'unguarded unit check');
  assert.equal(code.split('adoptDeadLock(').length,2,'one call site');
  // The journal line carries the closed label only, and the online fail-stop handler is registered once.
  assert.ok(code.includes("console.log('Quant research storage lock at startup: '+(STORAGE_LOCK_ADOPT_LABELS.includes(startupLock.label)?startupLock.label:'FAILED'))"));

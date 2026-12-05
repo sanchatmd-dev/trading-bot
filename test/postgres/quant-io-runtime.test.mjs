@@ -1269,4 +1269,21 @@ test('F3d: the CAS needs the STARTING row of this lease and unit; any other row 
   await runtime.reserve({...args(),expectedRevision:0,allowance});
   await assert.rejects(runtime.start(args()),{message:'prepare failed'});
   assert.equal(runtime.startAborts.get(opKey()),'CAS_SKIPPED');assert.equal(await launchState(),'STARTING');
+  // A row of another lease with the same unit is never touched either: the lease token of the STARTING row changes after the job
+  // lock of start() and before the CAS (prepare() runs between them), so the CAS meets a STARTING row of a foreign lease.
+  await freshJob('io-runtime-f3d-cas-lease');
+  const unit=quantIoUnitName(claimed.job_id,operationId),foreign=randomUUID();
+  assert.notEqual(foreign,claimed.lease_token);
+  failingPrepare(Error('prepare failed'),{before:async()=>{
+    await db.query('ALTER TABLE quant_io_launches DISABLE TRIGGER USER');
+    try{await db.query("UPDATE quant_io_launches SET lease_token=$2 WHERE job_id=$1 AND state='STARTING'",[claimed.job_id,foreign]);}
+    finally{await db.query('ALTER TABLE quant_io_launches ENABLE TRIGGER USER');}
+  }});
+  await runtime.reserve({...args(),expectedRevision:0,allowance});
+  await assert.rejects(runtime.start(args()),{message:'prepare failed'});
+  assert.equal(runtime.startAborts.get(opKey()),'CAS_SKIPPED');
+  const rows=(await db.query('SELECT state,lease_token,unit_name FROM quant_io_launches')).rows;
+  assert.equal(rows.length,1);
+  assert.deepEqual({state:rows[0].state,lease_token:rows[0].lease_token,unit_name:rows[0].unit_name},{state:'STARTING',lease_token:foreign,unit_name:unit},
+    'the foreign lease row is unchanged: still STARTING, not STOP_PROVEN');
 });
