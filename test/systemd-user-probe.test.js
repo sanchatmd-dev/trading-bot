@@ -10,7 +10,9 @@
 //
 // Summary file: $RUNNER_TEMP/systemd-probe.txt holds exactly eight newline-terminated lines in a fixed order, each
 // KEY=value with a value from the closed token alphabet [A-Za-z0-9_.,:/<>-] and its own length cap. The workflow
-// publish step re-checks every line. No runner path, user name or host name leaves the probe. The eighth line is
+// publish step re-checks every line. F2/F3 packet P5 appends eight more lines after DIAG (F2ROWS, OWNER_V2, OWNER_V2N, FORM_NEW,
+// FORM_OLD, FORM_TMP, FORM_PAIR, FORM_ADOPT; see the P5 block above cleanup), so the file now holds sixteen lines in a fixed order,
+// the first eight unchanged. No runner path, user name or host name leaves the probe. The eighth line is
 // DIAG (C15): one token <row>:<stage>:<observed> for every row that is not PASS, with stage and observed taken only
 // from the closed lists DIAG_STAGES and DIAG_OBSERVED below, so a failing row can be diagnosed from the public check
 // annotations alone. Row h always adds its U8 observation (h:U8:HOLDS or h:U8:NOT_HERE). DIAG is a record only.
@@ -49,6 +51,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import {fileURLToPath} from 'node:url';
 
 const ENABLED=process.env.SYSTEMD_PROBE==='1';
 
@@ -1082,6 +1085,315 @@ async function runLinuxRows(){
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// F2/F3 packet P5: a real-systemd adopt row, filesystem and /proc facts, and the Linux owner and rename forms written by the
+// real P1 StorageBudget. They run after the rows above, each with its own time limit and a finally that stops its unit, kills
+// its children and removes its temp folder. They publish through the keys F2ROWS, OWNER_V2, OWNER_V2N, FORM_NEW, FORM_OLD,
+// FORM_TMP, FORM_PAIR and FORM_ADOPT, appended after DIAG. Only the product modules named in the helper are imported (storage-budget
+// and the launcher stop path in process-supervisor). Every row failure is a FAIL token in F2ROWS or a FAIL value, and fails the test.
+//
+// F2ROWS is `<id>:<form>` joined by commas, in the order of F2_ROW_IDS:
+//   adopt:ADOPTED_FREE      a real transient unit holds the lock; SIGKILL by systemctl kill, systemctl stop (the launcher's
+//                           stopQuantUnit), /proc/<pid> gone; adoptDeadLock ONLINE_CHILD bound to pid and start ticks gives
+//                           ADOPTED and the lock path is free. Other results are FAIL_<label>[_<cause>].
+//   stop:TRUE|FALSE        what stopQuantUnit returned (recorded, not gating)
+//   rnne:ENOTEMPTY|EEXIST  rename of a directory onto a non-empty directory failed with this code
+//   rnempty:OK             rename of a directory onto an empty directory succeeded
+//   linkx:EEXIST           link onto an existing name failed with EEXIST
+//   pidns:pid:<N>          /proc/self/ns/pid link text has the shape pid:[N] (N is printed as <N>)
+//   bootid:UUID_LC         /proc/sys/kernel/random/boot_id is a lowercase UUID
+//   deadpid:ENOENT_ESRCH   lstat of /proc/<reaped pid> gave ENOENT and kill(pid,0) gave ESRCH
+//   forms:OK               all seven owner and rename forms were captured
+// Any other result is FAIL, FAIL_<observed> or NOTRUN.
+//
+// OWNER_V2 and OWNER_V2N are the exact bytes of owner.json as written by the real lock acquisition, version 2 with non-null and
+// with null startTicks, bootId and pidNs. FORM_NEW, FORM_OLD, FORM_TMP, FORM_PAIR and FORM_ADOPT are one compact JSON record each
+// (kind, entries with name, type, mode, nlink and children, file texts), taken while a child process is paused at the step.
+// The summary alphabet has no JSON punctuation, so every one of these values is the base64url text (no padding) of its bytes:
+//   node -e "process.stdout.write(Buffer.from(process.argv[1],'base64url'))" <value>
+// A value that would pass its cap is the token TOOLONG. The temp folder path is replaced by <T> inside the record before encoding.
+const F2_HELPER_URL=new URL('./helpers/storage-lock-probe-child.mjs',import.meta.url);
+const F2_HELPER_PATH=fileURLToPath(F2_HELPER_URL);
+const F2_KEYS=Object.freeze([['F2ROWS',300],['OWNER_V2',400],['OWNER_V2N',400],['FORM_NEW',1000],['FORM_OLD',1000],['FORM_TMP',1000],['FORM_PAIR',1000],['FORM_ADOPT',1000]]);
+const F2_ROW_IDS=Object.freeze(['adopt','stop','rnne','rnempty','linkx','pidns','bootid','deadpid','forms']);
+const F2_EXPECT=Object.freeze({
+  adopt:value=>value==='ADOPTED_FREE',
+  stop:value=>value==='TRUE'||value==='FALSE',
+  rnne:value=>value==='ENOTEMPTY'||value==='EEXIST',
+  rnempty:value=>value==='OK',
+  linkx:value=>value==='EEXIST',
+  pidns:value=>value==='pid:<N>',
+  bootid:value=>value==='UUID_LC',
+  deadpid:value=>value==='ENOENT_ESRCH',
+  forms:value=>value==='OK',
+});
+const F2_UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const F2_OWNER_V2_KEYS='bootId,createdAt,pid,pidNs,startTicks,token,v';
+const F2_TMP=[];
+async function f2Bounded(limitMs,work){
+  let timer;
+  const limit=new Promise((resolve,reject)=>{timer=setTimeout(()=>reject(new ProbeFail('f2 row timeout','TIMEOUT')),limitMs);});
+  try{return await Promise.race([work(),limit]);}finally{clearTimeout(timer);}
+}
+function f2Tmp(state,prefix){
+  const folder=fs.mkdtempSync(path.join(os.tmpdir(),prefix));
+  F2_TMP.push(folder);
+  state.made.tmp.push(folder);
+  return folder;
+}
+function f2Helper(env){
+  const base={...(CHILD_ENV||process.env)};
+  delete base.NODE_TEST_CONTEXT;
+  return spawn(process.execPath,[F2_HELPER_PATH],{env:{...base,...env},stdio:['ignore','pipe','pipe']});
+}
+function f2WaitLine(child,pattern,limitMs){
+  return new Promise((resolve,reject)=>{
+    let text='',settled=false;
+    const finish=(settle,value)=>{if(settled)return;settled=true;clearTimeout(timer);settle(value);};
+    const timer=setTimeout(()=>finish(reject,new ProbeFail('f2 child line timeout','TIMEOUT')),limitMs);
+    child.stdout.on('data',data=>{
+      text+=data.toString('utf8');
+      const hit=pattern.exec(text);
+      if(hit)finish(resolve,hit[0]);
+      else if(/^ERROR /m.test(text))finish(reject,new ProbeFail(`f2 child ${text.trim().slice(0,60)}`,'ERROR'));
+    });
+    child.on('exit',()=>finish(reject,new ProbeFail('f2 child exited early','ERROR')));
+  });
+}
+async function f2StopChild(child){
+  if(child.exitCode===null&&child.signalCode===null){try{child.kill('SIGKILL');}catch{/* already gone */}}
+  await Promise.race([exited(child),sleep(5000)]);
+}
+const f2Mode=stat=>(stat.mode&0o7777).toString(8).padStart(4,'0');
+function f2Describe(dir,name){
+  const full=path.join(dir,name);
+  const stat=fs.lstatSync(full);
+  const entry={name,type:stat.isDirectory()?'dir':stat.isFile()?'file':stat.isSymbolicLink()?'link':'other',mode:f2Mode(stat),nlink:stat.nlink};
+  if(stat.isDirectory())entry.children=fs.readdirSync(full).sort();
+  return {entry,stat};
+}
+const f2Text=file=>fs.readFileSync(file).toString('utf8');
+// One record, sanitized and encoded; TOOLONG when it would pass the cap of its key.
+function f2Encode(key,root,bytes){
+  const text=bytes.toString('utf8').split(root).join('<T>');
+  const value=Buffer.from(text,'utf8').toString('base64url');
+  return value.length>Object.fromEntries(F2_KEYS)[key]?'TOOLONG':value;
+}
+function f2Record(key,root,kind,entries,files,extra={}){
+  return f2Encode(key,root,Buffer.from(JSON.stringify({kind,...extra,entries,files}),'utf8'));
+}
+// Runs a helper child that pauses at a named call, hands the paused on-disk state to read(root), then kills the child.
+async function f2Paused(state,scenario,pause,read,options={}){
+  const root=options.root||f2Tmp(state,'f2-form-');
+  const child=f2Helper({SLP_ROOT:root,SLP_SCENARIO:scenario,SLP_PAUSE:pause,...(options.env||{})});
+  try{
+    await f2WaitLine(child,/PAUSED \w+ (?:before|after)/,20000);
+    return read(root);
+  }finally{await f2StopChild(child);}
+}
+const startTicksOfStat=text=>{
+  const end=text.lastIndexOf(')');
+  if(end<0)return null;
+  const value=text.slice(end+2).trim().split(/\s+/)[19];
+  return /^[0-9]{1,20}$/.test(value||'')?value:null;
+};
+
+// Row adopt and stop: a real transient user unit holds the storage lock; the unit is killed and stopped the way the launcher does.
+async function f2Adopt(state,mods){
+  const root=f2Tmp(state,'f2-adopt-');
+  const unit=`robot-quant-probe-${hex(6)}.service`;      // the launcher's stopQuantUnit accepts only robot-quant-*.service
+  state.transient.push(unit);
+  try{
+    const run=await exec('systemd-run',['--user','--quiet','--collect',`--unit=${unit}`,'--property=KillMode=control-group','--property=TimeoutStopSec=3',
+      `--setenv=SLP_ROOT=${root}`,'--setenv=SLP_SCENARIO=hold','--',process.execPath,F2_HELPER_PATH],{timeoutMs:20000});
+    if(run.code!==0)throw new ProbeFail(`systemd-run failed code=${run.code} ${run.spawnError||''}${run.timedOut?' timeout':''}`,'CMD_FAIL');
+    const ownerFile=path.join(root,'.storage-lock','owner.json');
+    let owner=null;
+    const held=await waitUntil(()=>{
+      try{owner=JSON.parse(f2Text(ownerFile));return Number.isSafeInteger(owner.pid)&&typeof owner.token==='string';}catch{return false;}
+    },20000,100);
+    if(!held)throw new ProbeFail('unit never took the lock','TIMEOUT');
+    const shown=await sc(['show','--property=MainPID','--value',unit]);
+    const mainPid=Number.parseInt(shown.stdout.trim(),10);
+    if(!(mainPid>1)||mainPid!==owner.pid)return `FAIL_PID`;
+    const ticks=startTicksOfStat(fs.readFileSync(`/proc/${mainPid}/stat`,'utf8'));
+    if(ticks===null||ticks!==owner.startTicks)return `FAIL_TICKS`;
+    const stopped=await mods.stopQuantUnit(unit);          // systemctl --user kill SIGKILL, systemctl --user stop, show
+    state.f2.stop=stopped===true?'TRUE':'FALSE';
+    if(!await waitUntil(()=>lstatOrNull(`/proc/${mainPid}`)===null,10000,100))return 'FAIL_PID_ALIVE';
+    const budget=new mods.StorageBudget({root,diskQuotaBytes:1048576,tempQuotaBytes:1048576,freeFloorBytes:0});
+    const result=await budget.adoptDeadLock({mode:'ONLINE_CHILD',bind:{pid:mainPid,startTicks:ticks}});
+    if(result.label!=='ADOPTED')return sanitize(`FAIL_${result.label}${result.cause?`_${result.cause}`:''}`).slice(0,60);
+    if(lstatOrNull(path.join(root,'.storage-lock'))!==null)return 'FAIL_LOCK_REMAINS';
+    return 'ADOPTED_FREE';
+  }finally{
+    try{await sc(['kill','--kill-whom=all','--signal=KILL',unit],{timeoutMs:10000});}catch{/* best effort */}
+    try{await sc(['stop',unit],{timeoutMs:15000});}catch{/* best effort */}
+    fs.rmSync(root,{recursive:true,force:true});
+  }
+}
+
+// Rows rnne, rnempty, linkx, pidns, bootid and deadpid.
+function f2Rename(state,nonEmpty){
+  const root=f2Tmp(state,'f2-rename-');
+  const from=path.join(root,'from'),to=path.join(root,'to');
+  fs.mkdirSync(from);fs.writeFileSync(path.join(from,'a'),'a');
+  fs.mkdirSync(to);
+  if(nonEmpty)fs.writeFileSync(path.join(to,'b'),'b');
+  try{fs.renameSync(from,to);}catch(failure){
+    if(!nonEmpty)return sanitize(`FAIL_${failure.code||'ERR'}`);
+    return sanitize(failure.code||'ERR');
+  }
+  if(nonEmpty)return 'FAIL_NOERR';
+  return fs.existsSync(path.join(to,'a'))&&!fs.existsSync(from)?'OK':'FAIL_CONTENT';
+}
+function f2Link(state){
+  const root=f2Tmp(state,'f2-link-');
+  const first=path.join(root,'first'),second=path.join(root,'second');
+  fs.writeFileSync(first,'1');fs.writeFileSync(second,'2');
+  try{fs.linkSync(first,second);}catch(failure){return sanitize(failure.code||'ERR');}
+  return 'FAIL_NOERR';
+}
+function f2PidNs(){
+  const text=fs.readlinkSync('/proc/self/ns/pid');
+  return /^pid:\[[0-9]{1,20}\]$/.test(text)?'pid:<N>':sanitize(`FAIL_${text.replace(/[0-9]+/g,'N')}`).slice(0,40);
+}
+function f2BootId(){
+  const text=fs.readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim();
+  return F2_UUID.test(text)?'UUID_LC':'FAIL_SHAPE';
+}
+async function f2DeadPid(){
+  const child=spawn('sh',['-c','exit 0'],{stdio:'ignore'});
+  const pid=child.pid;
+  await exited(child);
+  await new Promise(resolve=>setImmediate(resolve));     // the exit event has fired, so the pid has been reaped
+  let lstatCode='NONE';
+  try{fs.lstatSync(`/proc/${pid}`);}catch(failure){lstatCode=failure.code||'ERR';}
+  let killCode='NONE';
+  try{process.kill(pid,0);}catch(failure){killCode=failure.code||'ERR';}
+  return lstatCode==='ENOENT'&&killCode==='ESRCH'?'ENOENT_ESRCH':sanitize(`FAIL_${lstatCode}_${killCode}`);
+}
+
+// Row forms: owner.json (version 2, non-null and null identity) and the rename forms of acquisition, unlock, records and adoption.
+async function f2OwnerBytes(state,mods,seams){
+  const root=f2Tmp(state,'f2-owner-');
+  const budget=new mods.StorageBudget({root,diskQuotaBytes:1048576,tempQuotaBytes:1048576,freeFloorBytes:0,...(seams?{seams}:{})});
+  const identity=await budget.selfIdentity();
+  let bytes=null;
+  await budget.locked(async()=>{bytes=fs.readFileSync(path.join(root,'.storage-lock','owner.json'));});
+  const value=JSON.parse(bytes.toString('utf8'));
+  eq(Object.keys(value).sort().join(','),F2_OWNER_V2_KEYS,'owner.json keys');
+  eq(value.v,2,'owner.json version');
+  if(seams){
+    ok(identity.startTicks===null&&identity.bootId===null&&identity.pidNs===null,'identity seams did not give null');
+    ok(value.startTicks===null&&value.bootId===null&&value.pidNs===null,'owner.json identity is not null');
+  }else{
+    ok(/^[0-9]{1,20}$/.test(value.startTicks||'')&&F2_UUID.test(value.bootId||'')&&/^pid:\[[0-9]{1,20}\]$/.test(value.pidNs||''),'owner.json identity is null or malformed');
+  }
+  return {root,bytes};
+}
+async function f2Forms(state,mods){
+  const keys=state.f2Keys;
+  const results=[];
+  const attempt=async(key,work)=>{
+    try{keys[key]=await work();}catch(failure){
+      keys[key]='FAIL';
+      state.notes.push(`f2 ${key}: ${String(failure&&failure.message||failure).slice(0,120)}`);
+    }
+    results.push(keys[key]);
+  };
+  await attempt('OWNER_V2',async()=>{const {root,bytes}=await f2OwnerBytes(state,mods,null);return f2Encode('OWNER_V2',root,bytes);});
+  await attempt('OWNER_V2N',async()=>{
+    const seams={readSelfStat:async()=>null,readBootId:async()=>null,readPidNs:async()=>null};
+    const {root,bytes}=await f2OwnerBytes(state,mods,seams);
+    return f2Encode('OWNER_V2N',root,bytes);
+  });
+  // Acquisition: the staging directory before the rename to .storage-lock.
+  await attempt('FORM_NEW',()=>f2Paused(state,'reserve','rename|\\.storage-lock\\.new-|before',root=>{
+    const names=fs.readdirSync(root).filter(name=>name.startsWith('.storage-lock.new-'));
+    eq(names.length,1,'one .new- directory');
+    ok(mods.STORAGE_LOCK_CRASH_NAME.test(names[0]),'.new- name form');
+    const {entry}=f2Describe(root,names[0]);
+    return f2Record('FORM_NEW',root,'LOCK_NEW',[entry],{'owner.json':f2Text(path.join(root,names[0],'owner.json'))},{lockPresent:fs.existsSync(path.join(root,'.storage-lock'))});
+  }));
+  // Unlock: the lock renamed to .old- and not yet removed.
+  await attempt('FORM_OLD',()=>f2Paused(state,'reserve','rename|\\.storage-lock\\.old-|after',root=>{
+    const names=fs.readdirSync(root).filter(name=>name.startsWith('.storage-lock.old-'));
+    eq(names.length,1,'one .old- directory');
+    ok(mods.STORAGE_LOCK_CRASH_NAME.test(names[0]),'.old- name form');
+    const {entry}=f2Describe(root,names[0]);
+    return f2Record('FORM_OLD',root,'LOCK_OLD',[entry],{'owner.json':f2Text(path.join(root,names[0],'owner.json'))},{lockPresent:fs.existsSync(path.join(root,'.storage-lock'))});
+  }));
+  // Reservation record: the .tmp alone, before the link.
+  await attempt('FORM_TMP',()=>f2Paused(state,'reserve','link|\\.json\\.tmp|before',root=>{
+    const ledger=path.join(root,'.storage-reservations');
+    const names=fs.readdirSync(ledger);
+    eq(names.length,1,'one ledger name');
+    ok(mods.STORAGE_RECORD_TMP_NAME.test(names[0]),'.json.tmp name form');
+    const {entry}=f2Describe(ledger,names[0]);
+    return f2Record('FORM_TMP',root,'RECORD_TMP_ALONE',[entry],{[names[0]]:f2Text(path.join(ledger,names[0]))});
+  }));
+  // Reservation record: the .tmp paired with its final name, link count 2.
+  await attempt('FORM_PAIR',()=>f2Paused(state,'reserve','link|\\.json\\.tmp|after',root=>{
+    const ledger=path.join(root,'.storage-reservations');
+    const names=fs.readdirSync(ledger).sort();
+    eq(names.length,2,'two ledger names');
+    const tmp=names.find(name=>name.endsWith('.json.tmp')),final=names.find(name=>name.endsWith('.json')&&!name.endsWith('.tmp'));
+    ok(tmp&&final&&tmp===`${final}.tmp`,'record pair names');
+    const first=f2Describe(ledger,final),second=f2Describe(ledger,tmp);
+    eq(first.stat.nlink,2,'final link count');
+    eq(second.stat.nlink,2,'tmp link count');
+    return f2Record('FORM_PAIR',root,'RECORD_TMP_PAIRED',[first.entry,second.entry],{[final]:f2Text(path.join(ledger,final))},{sameInode:first.stat.ino===second.stat.ino});
+  }));
+  // Adoption: a dead holder's lock, and an adopter paused after it wrote owner.json.adopt-<uuid>, before the rename over owner.json.
+  await attempt('FORM_ADOPT',async()=>{
+    const root=f2Tmp(state,'f2-adopt-form-');
+    const holder=f2Helper({SLP_ROOT:root,SLP_SCENARIO:'hold'});
+    try{await f2WaitLine(holder,/LOCKED/,20000);}finally{await f2StopChild(holder);}
+    return f2Paused(state,'adopt','rename|owner\\.json\\.adopt-|before',()=>{
+      const lock=path.join(root,'.storage-lock');
+      const names=fs.readdirSync(lock).sort();
+      const adopt=names.filter(name=>mods.STORAGE_ADOPT_NAME.test(name));
+      eq(adopt.length,1,'one adopt file');
+      ok(names.includes('owner.json')&&names.length===2,'lock holds owner.json and the adopt file');
+      const owner=f2Describe(lock,'owner.json'),adopted=f2Describe(lock,adopt[0]);
+      return f2Record('FORM_ADOPT',root,'LOCK_ADOPT',[owner.entry,adopted.entry],{[adopt[0]]:f2Text(path.join(lock,adopt[0]))},{lock:f2Describe(root,'.storage-lock').entry});
+    },{root,env:{SLP_ADOPT_MODE:'STARTUP'}});
+  });
+  return results.every(value=>/^[A-Za-z0-9_-]+$/.test(value)&&value!=='FAIL'&&value!=='TOOLONG')?'OK':'FAIL';
+}
+
+async function runF2Rows(state){
+  state.f2=Object.fromEntries(F2_ROW_IDS.map(id=>[id,'NOTRUN']));
+  state.f2Keys=Object.fromEntries(F2_KEYS.slice(1).map(([key])=>[key,'NOTRUN']));
+  const run=async(id,limitMs,work)=>{
+    try{state.f2[id]=sanitize(await f2Bounded(limitMs,work));}
+    catch(failure){
+      state.f2[id]=failure&&failure.obs==='TIMEOUT'?'FAIL_TIMEOUT':'FAIL';
+      state.notes.push(`f2 ${id}: ${String(failure&&failure.message||failure).slice(0,120)}`);
+    }
+  };
+  let mods=null;
+  try{mods=await f2Bounded(60000,()=>import(F2_HELPER_URL.href).then(helper=>helper.loadProductModules()));}
+  catch(failure){state.notes.push(`f2 modules: ${String(failure&&failure.message||failure).slice(0,120)}`);}
+  try{
+    if(mods){
+      await run('adopt',90000,()=>f2Adopt(state,mods));
+      await run('forms',150000,()=>f2Forms(state,mods));
+    }
+    await run('rnne',10000,async()=>f2Rename(state,true));
+    await run('rnempty',10000,async()=>f2Rename(state,false));
+    await run('linkx',10000,async()=>f2Link(state));
+    await run('pidns',10000,async()=>f2PidNs());
+    await run('bootid',10000,async()=>f2BootId());
+    await run('deadpid',10000,f2DeadPid);
+  }finally{
+    for(const folder of F2_TMP.splice(0))try{fs.rmSync(folder,{recursive:true,force:true});}catch{/* the cleanup step reports a leftover */}
+  }
+}
+// Exposed for a local check of the helper and the form capture; the test below is the only caller in the suite.
+export const f2ForLocalCheck=Object.freeze({runF2Rows,F2_KEYS,F2_ROW_IDS});
+
+// ---------------------------------------------------------------------------------------------------------------
 // Cleanup: stop the holder, remove every file and folder the probe made, reload. Runs in finally blocks.
 async function cleanup(){
   const attempt=async work=>{try{await work();}catch(failure){S.cleanupFailed.push(String(failure&&failure.message||failure).slice(0,100));}};
@@ -1178,8 +1490,11 @@ function summaryText(){
     ['FORMS',`ver:${S.forms.ver},frag:${S.forms.frag},empty:${S.forms.empty},k:${S.forms.k}`],
     ['LINUX_ROWS',linuxRows],
     ['DIAG',diagText()],
+    // F2/F3 packet P5 lines, appended after the eight above.
+    ['F2ROWS',F2_ROW_IDS.map(id=>`${id}:${S.f2?S.f2[id]:'NOTRUN'}`).join(',')],
+    ...F2_KEYS.slice(1).map(([key])=>[key,S.f2Keys?S.f2Keys[key]:'NOTRUN']),
   ];
-  const caps=Object.fromEntries(NOTICE_KEYS);
+  const caps=Object.fromEntries([...NOTICE_KEYS,...F2_KEYS]);
   return lines.map(([key,value])=>noticeLine(key,value,caps[key])).join('');
 }
 function writeSummary(){
@@ -1209,6 +1524,7 @@ test('systemd user manager probe (SYSTEMD_PROBE=1 only)',{skip:ENABLED?false:'SY
     fatal=failure;
     S.fatalDiag={stage:STAGE,obs:classify(failure)};
   }finally{
+    try{await runF2Rows(S);}catch(failure){S.notes.push(`f2 rows: ${String(failure&&failure.message||failure).slice(0,120)}`);}
     await cleanup();
     try{writeSummary();}catch(failure){fatal=fatal||failure;}
   }
@@ -1225,6 +1541,8 @@ test('systemd user manager probe (SYSTEMD_PROBE=1 only)',{skip:ENABLED?false:'SY
     if(outcome.r!=='PASS')problems.push(`row ${letter} ${outcome.r}${outcome.note?` ${outcome.note}`:''}`);
   }
   for(const [id,form] of LINUX_ROW_FORMS)if(S.linux[id]!==form)problems.push(`linux row ${id}`);
+  for(const id of F2_ROW_IDS)if(!S.f2||!F2_EXPECT[id](S.f2[id]))problems.push(`f2 row ${id} ${S.f2?S.f2[id]:'NOTRUN'}`);
+  if(S.f2Keys)for(const [key] of F2_KEYS.slice(1))if(!/^[A-Za-z0-9_-]+$/.test(S.f2Keys[key])||['FAIL','TOOLONG','NOTRUN'].includes(S.f2Keys[key]))problems.push(`f2 key ${key} ${S.f2Keys[key]}`);
   if(S.cleanupFailed.length)problems.push(`cleanup: ${S.cleanupFailed.join('; ')}`);
   if(problems.length)throw new ProbeFail(problems.join(' | '));
 });
