@@ -40,7 +40,7 @@ const fixtureLauncher=(sampleOverride,readyOverride,terminal=null)=>({spawnPrepa
       return rawStop();
     }};
   const rawStop=()=>{stops++;terminal?.events.push('stop');return {unitName,launcherClosed:true,startRegistered:true,
-    pendingStartsExcluded:true,unitStopped:true,stops};};
+    pendingStartsExcluded:true,unitStopped:true,physicalStopped:true,cleanup:'DONE',cleanupCause:'NONE',lockBreak:'NOT_NEEDED',stops};};
   if(terminal)handle.terminate=request=>{
     terminal.calls++;
     terminal.promise??=(async()=>{
@@ -79,9 +79,10 @@ async function armTerminal(overrides={}){
   await runtime.start(args());await runtime.ready(args());
   await runtime.bind(args());await runtime.release(args());
 }
-const stopDigest=()=>hash(canonical({version:'quant-io-stop-proof-v1',jobId:claimed.job_id,operationId,
+// F3a: digest v2. `unitStopped` is the physical stop; the readiness cleanup result is part of the digest.
+const stopDigest=(cleanup='DONE')=>hash(canonical({version:'quant-io-stop-proof-v2',jobId:claimed.job_id,operationId,
   unitName:quantIoUnitName(claimed.job_id,operationId),launcherClosed:true,startRegistered:true,
-  pendingStartsExcluded:true,unitStopped:true}));
+  pendingStartsExcluded:true,unitStopped:true,cleanup}));
 const readbackDigest=(read,write,postExit='REMOVED')=>terminalReadbackDigest({jobId:claimed.job_id,operationId,
   unitName:quantIoUnitName(claimed.job_id,operationId),group:'/user.slice/'+quantIoUnitName(claimed.job_id,operationId),
   cgroupInode:23,invocationId:'1'.repeat(32),pid:4242,procStartTicks:'12345',deviceId:'8:0',deviceInode:17,
@@ -173,7 +174,9 @@ test('lease lost during async preparation aborts reservation without spawning',a
   await runtime.reserve({...args(),expectedRevision:0,allowance});
   await assert.rejects(runtime.start(args()),{code:'QUANT_IO_LEASE_LOST'});
   assert.equal(spawned,0);assert.equal(aborted,1);
-  assert.equal((await db.query('SELECT state FROM quant_io_launches')).rows[0].state,'STARTING');
+  // F3d: the spawn was never invoked, so the row is proven stopped (it stayed STARTING before F3).
+  assert.equal((await db.query('SELECT state FROM quant_io_launches')).rows[0].state,'STOP_PROVEN');
+  assert.equal(runtime.startAborts.get(claimed.job_id+':'+operationId),'STOP_PROVEN_NO_SPAWN');
 });
 
 test('SQL guard blocks alternate scheduler release and lease replacement',async()=>{
@@ -1131,4 +1134,139 @@ test('an inconsistent job (a launch row without an operation, or an operation wi
   assert.deepEqual(orphan,{status:'STOPPING',proof:'UNCONFIRMED'});
   assert.equal((await ledgerState()).operations[0].status,'RESERVED');
   assert.equal((await db.query('SELECT status FROM quant_foundation_jobs')).rows[0].status,'STOPPING');
+});
+
+// ---- F3a, F3d (F2/F3 P2) ----
+const unitOf=()=>quantIoUnitName(claimed.job_id,operationId);
+const opKey=()=>claimed.job_id+':'+operationId;
+
+test('F3a: a trusted stop with a failed cleanup settles; the stored stop digest is v2 and carries the cleanup result',async()=>{
+  const stopProof={unitName:unitOf(),launcherClosed:true,startRegistered:true,pendingStartsExcluded:true,unitStopped:true,
+    physicalStopped:true,cleanup:'FAILED',cleanupCause:'RELEASE_LOCKED',lockBreak:'OWNER_ALIVE',cleanupMs:5000,stopMs:20};
+  await armTerminal({stopProof});
+  const diagnostics=[];
+  const cancelled=await runtime.cancel({ownerId:'owner-a',...args(),onTerminalDiagnostic:value=>diagnostics.push(value)});
+  assert.equal(cancelled.status,'CANCELLED');assert.equal(cancelled.proof,'MEASURED_FINAL_SETTLED');
+  const operation=(await ledgerState()).operations[0];
+  assert.equal(operation.status,'SETTLED');
+  assert.equal(operation.terminal_proof.stop_proof_sha256,stopDigest('FAILED'));
+  assert.notEqual(stopDigest('FAILED'),stopDigest('DONE'));
+  const v1=hash(canonical({version:'quant-io-stop-proof-v1',jobId:claimed.job_id,operationId,unitName:unitOf(),launcherClosed:true,
+    startRegistered:true,pendingStartsExcluded:true,unitStopped:true}));
+  assert.notEqual(operation.terminal_proof.stop_proof_sha256,v1);
+  assert.equal(await launchState(),'STOP_PROVEN');
+  assert.equal(diagnostics.length,1);
+  assert.deepEqual({cleanup:diagnostics[0].stop.cleanup,cleanupCause:diagnostics[0].stop.cleanupCause,lockBreak:diagnostics[0].stop.lockBreak,
+    physicalStopped:diagnostics[0].stop.physicalStopped},{cleanup:'FAILED',cleanupCause:'RELEASE_LOCKED',lockBreak:'OWNER_ALIVE',physicalStopped:true});
+  assert.equal(Object.hasOwn(diagnostics[0],'startAbort'),false);
+  // A proof without the cleanup field digests as NOT_RUN, never as DONE.
+  await freshJob('io-runtime-f3a-bare');
+  await armTerminal({stopProof:{unitName:unitOf(),launcherClosed:true,startRegistered:true,pendingStartsExcluded:true,unitStopped:true}});
+  await runtime.cancel({ownerId:'owner-a',...args()});
+  assert.equal((await ledgerState()).operations[0].terminal_proof.stop_proof_sha256,stopDigest('NOT_RUN'));
+  // The physical stop still decides: not stopped stays UNCONFIRMED whatever the cleanup says.
+  await freshJob('io-runtime-f3a-unstopped');
+  await armTerminal({stopProof:{unitName:unitOf(),launcherClosed:true,startRegistered:true,pendingStartsExcluded:true,unitStopped:false,
+    physicalStopped:false,cleanup:'NOT_RUN',cleanupCause:'NONE',lockBreak:'NOT_RUN'}});
+  const blocked=await runtime.cancel({ownerId:'owner-a',...args()});
+  assert.deepEqual(blocked,{status:'STOPPING',proof:'UNCONFIRMED'});
+});
+
+/** A runtime whose launcher prepare() fails before any spawn. */
+const failingPrepare=(error,{before=null}={})=>{
+  launcher={spawnPrepared(){throw Error('unexpected spawn');},async prepare(){await before?.();throw error;}};
+  runtime=new QuantIoRuntime({db,ledger,scheduler,launcher,clock:()=>now});
+};
+
+test('F3d: a prepare() failure before any spawn proves STOP_PROVEN; the job ends CANCELLED and its allowance is charged',async()=>{
+  failingPrepare(Object.assign(Error('STORAGE_LOCKED'),{code:'STORAGE_LOCKED'}));
+  await runtime.reserve({...args(),expectedRevision:0,allowance});
+  await assert.rejects(runtime.start(args()),{code:'STORAGE_LOCKED'});
+  assert.equal(await launchState(),'STOP_PROVEN');
+  assert.equal(runtime.startAborts.get(opKey()),'STOP_PROVEN_NO_SPAWN');
+  const diagnostics=[];
+  const cancelled=await runtime.cancel({ownerId:'owner-a',...args(),onTerminalDiagnostic:value=>diagnostics.push(value)});
+  assert.equal(cancelled.status,'CANCELLED');assert.equal(cancelled.proof,'UNKNOWN_FINAL_CHARGED');
+  const stored=await ledgerState();
+  assert.equal(stored.operations[0].status,'CRASHED');
+  assert.deepEqual(stored.charged,allowance);
+  assert.equal(await launchState(),'STOP_PROVEN');
+  const row=await jobRow();
+  assert.equal(row.status,'CANCELLED');assert.equal(row.result,null);
+  assert.deepEqual(await canReleaseQuantIo(db,row),{ok:true});
+  assert.equal(diagnostics.length,1);assert.equal(diagnostics[0].startAbort,'STOP_PROVEN_NO_SPAWN');
+  assert.equal(diagnostics[0].proof,'UNKNOWN_FINAL_CHARGED');assert.equal(diagnostics[0].terminalStage,'NO_HANDLE');
+  assert.equal(runtime.startAborts.size,0,'reported once');
+  assert.equal(spawned,0);
+});
+
+test('F3d: a spawn that was invoked keeps STARTING, however it ends (prepared or plain launcher)',async()=>{
+  let aborted=0;
+  launcher={spawnPrepared(){throw Error('unexpected');},async prepare(){
+    return {spawnPrepared(){throw Object.assign(Error('spawn failed'),{code:'SPAWN_FAILED'});},async abort(){aborted++;}};
+  }};
+  runtime=new QuantIoRuntime({db,ledger,scheduler,launcher,clock:()=>now});
+  await runtime.reserve({...args(),expectedRevision:0,allowance});
+  // The scheduler transaction maps any callback failure to one closed code.
+  await assert.rejects(runtime.start(args()),{code:'QUANT_IO_ACCOUNTING_UNAVAILABLE'});
+  assert.equal(aborted,1);assert.equal(await launchState(),'STARTING');assert.equal(runtime.startAborts.size,0);
+  const diagnostics=[];
+  const blocked=await runtime.cancel({ownerId:'owner-a',...args(),onTerminalDiagnostic:value=>diagnostics.push(value)});
+  assert.deepEqual(blocked,{status:'STOPPING',proof:'UNCONFIRMED'});
+  assert.equal(Object.hasOwn(diagnostics[0],'startAbort'),false);
+  await freshJob('io-runtime-f3d-plain');
+  launcher={spawnPrepared(){throw Object.assign(Error('spawn failed'),{code:'SPAWN_FAILED'});}};
+  runtime=new QuantIoRuntime({db,ledger,scheduler,launcher,clock:()=>now});
+  await runtime.reserve({...args(),expectedRevision:0,allowance});
+  // The scheduler transaction maps any callback failure to one closed code.
+  await assert.rejects(runtime.start(args()),{code:'QUANT_IO_ACCOUNTING_UNAVAILABLE'});
+  assert.equal(await launchState(),'STARTING');assert.equal(runtime.startAborts.size,0);
+});
+
+test('F3d: an abort that fails after a pre-spawn failure is still uncertain, and the row is still proven stopped',async()=>{
+  launcher={spawnPrepared(){throw Error('unexpected spawn');},async prepare(){
+    return {spawnPrepared(){throw Error('unexpected spawn');},async abort(){throw Error('release failed');}};
+  }};
+  // The lease is lost between prepare() and the spawn check: the spawn never runs.
+  const original=launcher.prepare;
+  launcher.prepare=async options=>{const value=await original(options);await scheduler.cancel('owner-a',claimed.job_id);return value;};
+  runtime=new QuantIoRuntime({db,ledger,scheduler,launcher,clock:()=>now});
+  await runtime.reserve({...args(),expectedRevision:0,allowance});
+  await assert.rejects(runtime.start(args()),{code:'QUANT_IO_LAUNCH_UNCERTAIN'});
+  assert.equal(await launchState(),'STOP_PROVEN');assert.equal(runtime.startAborts.get(opKey()),'STOP_PROVEN_NO_SPAWN');
+});
+
+test('F3d: a row that moved first is CAS_SKIPPED and written no more; a failed transaction is CAS_FAILED and writes nothing',async()=>{
+  failingPrepare(Error('prepare failed'),{before:()=>db.query("UPDATE quant_io_launches SET state='STOP_PROVEN' WHERE job_id=$1",[claimed.job_id])});
+  await runtime.reserve({...args(),expectedRevision:0,allowance});
+  await assert.rejects(runtime.start(args()),{message:'prepare failed'});
+  assert.equal(runtime.startAborts.get(opKey()),'CAS_SKIPPED');assert.equal(await launchState(),'STOP_PROVEN');
+  const diagnostics=[];
+  await runtime.cancel({ownerId:'owner-a',...args(),onTerminalDiagnostic:value=>diagnostics.push(value)});
+  assert.equal(diagnostics[0].startAbort,'CAS_SKIPPED');
+  await freshJob('io-runtime-f3d-cas-failed');
+  let breakLocked=false;
+  failingPrepare(Error('prepare failed'),{before:()=>{breakLocked=true;}});
+  const locked=runtime.locked.bind(runtime);
+  runtime.locked=async(...values)=>{if(breakLocked)throw Error('transaction failed');return locked(...values);};
+  await runtime.reserve({...args(),expectedRevision:0,allowance});
+  await assert.rejects(runtime.start(args()),{message:'prepare failed'});
+  breakLocked=false;
+  assert.equal(runtime.startAborts.get(opKey()),'CAS_FAILED');assert.equal(await launchState(),'STARTING');
+  const failed=[];
+  const blocked=await runtime.cancel({ownerId:'owner-a',...args(),onTerminalDiagnostic:value=>failed.push(value)});
+  assert.deepEqual(blocked,{status:'STOPPING',proof:'UNCONFIRMED'});assert.equal(failed[0].startAbort,'CAS_FAILED');
+  assert.equal(await launchState(),'STARTING');
+});
+
+test('F3d: the CAS needs the STARTING row of this lease and unit; any other row or lease writes nothing',async()=>{
+  // A row of another unit name is never touched: the intent row is replaced by one with another unit before the CAS.
+  failingPrepare(Error('prepare failed'),{before:async()=>{
+    await db.query('ALTER TABLE quant_io_launches DISABLE TRIGGER USER');
+    try{await db.query("UPDATE quant_io_launches SET unit_name=$2 WHERE job_id=$1",[claimed.job_id,quantIoUnitName(claimed.job_id,'operation-other')]);}
+    finally{await db.query('ALTER TABLE quant_io_launches ENABLE TRIGGER USER');}
+  }});
+  await runtime.reserve({...args(),expectedRevision:0,allowance});
+  await assert.rejects(runtime.start(args()),{message:'prepare failed'});
+  assert.equal(runtime.startAborts.get(opKey()),'CAS_SKIPPED');assert.equal(await launchState(),'STARTING');
 });

@@ -5,7 +5,7 @@ import {QuantFoundationScheduler} from '../src/postgres/quant-foundation-schedul
 import {QuantResearchFoundationWorker,assertQuantHealthRecoveryPool,QUANT_HEALTH_RECOVERY_MINIMUM_POOL,
  QUANT_PROFILE_TERMINAL_LOG_REASONS,QUANT_PROFILE_RUN_ERRORS} from '../src/postgres/quant-research-foundation.js';
 import {QUANT_IO_DIAGNOSTIC_REASONS,QUANT_IO_TERMINAL_STAGES,QUANT_IO_CLEANUP_STATES,
- QUANT_IO_CLEANUP_CAUSES} from '../src/postgres/quant-io-runtime.js';
+ QUANT_IO_CLEANUP_CAUSES,QUANT_IO_LOCK_BREAK_STATES,QUANT_IO_START_ABORTS} from '../src/postgres/quant-io-runtime.js';
 import {prepareEnrollmentAttempt} from '../src/postgres/quant-profile-enrollment.js';
 import {createProfileEnrollmentTicketAuthority} from '../src/postgres/quant-profile-enrollment-ticket.js';
 import {profileV2Fixture} from './helpers/profile-v2-fixture.js';
@@ -302,6 +302,67 @@ test('F0 log: the record key set and every value class are fixed, so no path, pi
  for(const flag of ['launcherClosed','startRegistered','pendingStartsExcluded','physicalStopped'])assert.equal(typeof record.stop[flag],'boolean');
  for(const field of ['stopMs','cleanupMs'])assert.ok(Number.isSafeInteger(record.stop[field])&&record.stop[field]>=0&&record.stop[field]<=600000);
  assert.doesNotMatch(JSON.stringify(record),/private|robot-quant/);
+});
+
+// --- F2/F3 (P2): lockBreak beside the stop proof, startAbort at the top level, and the worker start-up break ------------------
+test('F3 enums: the lock break and start abort lists are fixed and frozen',()=>{
+ assert.deepEqual([...QUANT_IO_LOCK_BREAK_STATES],['NOT_RUN','NOT_NEEDED','ADOPTED','NOT_ELIGIBLE_FORM','NOT_ELIGIBLE_OWNER',
+  'OWNER_ALIVE','OWNER_UNKNOWN','TOKEN_CHANGED','FAILED']);
+ assert.deepEqual([...QUANT_IO_START_ABORTS],['STOP_PROVEN_NO_SPAWN','CAS_SKIPPED','CAS_FAILED']);
+ for(const list of [QUANT_IO_LOCK_BREAK_STATES,QUANT_IO_START_ABORTS])assert.ok(Object.isFrozen(list)&&new Set(list).size===list.length);
+});
+
+test('F3 log: stop.lockBreak and startAbort pass only from their lists; any other value is dropped',async()=>{
+ for(const lockBreak of QUANT_IO_LOCK_BREAK_STATES){
+  const record=await f0Record({diagnostic:{proof:'UNKNOWN_FINAL_CHARGED',reason:'UNKNOWN',stop:{...stopRecord,lockBreak}}});
+  assert.equal(record.stop.lockBreak,lockBreak);
+ }
+ for(const lockBreak of ['adopted','ADOPTED ','/private/path',undefined,null,7,{},['ADOPTED'],'']){
+  const record=await f0Record({diagnostic:{proof:'UNKNOWN_FINAL_CHARGED',reason:'UNKNOWN',stop:{...stopRecord,lockBreak}}});
+  assert.equal(Object.hasOwn(record.stop,'lockBreak'),false,String(lockBreak));
+ }
+ for(const startAbort of QUANT_IO_START_ABORTS){
+  const record=await f0Record({diagnostic:{proof:'UNKNOWN_FINAL_CHARGED',reason:'UNKNOWN',startAbort}});
+  assert.equal(record.startAbort,startAbort);
+ }
+ for(const startAbort of ['stop_proven_no_spawn','NO_SPAWN','/private/path',undefined,null,1,{},true]){
+  const record=await f0Record({diagnostic:{proof:'UNKNOWN_FINAL_CHARGED',reason:'UNKNOWN',startAbort}});
+  assert.equal(Object.hasOwn(record,'startAbort'),false,String(startAbort));
+ }
+ // A lockBreak alone makes the stop block; a run without either field has neither.
+ const only=await f0Record({diagnostic:{proof:'UNKNOWN_FINAL_CHARGED',reason:'UNKNOWN',stop:{lockBreak:'ADOPTED'}}});
+ assert.deepEqual(only.stop,{lockBreak:'ADOPTED'});
+ const none=await f0Record({diagnostic:{proof:'UNKNOWN_FINAL_CHARGED',reason:'UNKNOWN'}});
+ assert.equal(Object.hasOwn(none,'startAbort'),false);assert.equal(Object.hasOwn(none,'stop'),false);
+});
+
+test('F3 log: the record key set with the new fields is fixed and carries no path, pid or text',async()=>{
+ const keys=['jobId','proof','reason','runError','terminalReason','terminalStage','stop','startAbort','drainMs','barrierMs'];
+ const record=await f0Record({diagnostic:{proof:'UNKNOWN_FINAL_CHARGED',reason:'UNKNOWN',terminalStage:'FALLBACK',drainMs:1,barrierMs:2,
+  startAbort:'STOP_PROVEN_NO_SPAWN',stop:{...stopRecord,lockBreak:'OWNER_ALIVE',lockBreakCause:'/private/cause',failStop:true,pid:4242}},
+  error:Object.assign(new Error('/private/message'),{code:'QUANT_IO_LAUNCH_UNCERTAIN',terminal:{proof:'UNKNOWN_FINAL_CHARGED'}})});
+ assert.deepEqual(Object.keys(record).sort(),keys.sort());
+ assert.deepEqual(Object.keys(record.stop).sort(),['cleanup','cleanupCause','cleanupMs','launcherClosed','lockBreak',
+  'pendingStartsExcluded','physicalStopped','startRegistered','stopMs']);
+ assert.doesNotMatch(JSON.stringify(record),/private|4242|failStop/);
+});
+
+test('the worker entry point breaks a dead storage lock at start-up, after the storage owner check and the device check, before prepareCgroupIo (F2e)',()=>{
+ // quant-research-main.js runs top-level side effects, so it is checked from source with comments removed.
+ const code=fs.readFileSync(new URL('../src/postgres/quant-research-main.js',import.meta.url),'utf8')
+  .split('\n').filter(line=>!line.trim().startsWith('//')).join('\n');
+ const at=text=>{const index=code.indexOf(text);assert.ok(index>=0,text);return index;};
+ const owner=at('await assertQuantStorageOwner(db,'),device=at('await assertIoStorageDevice(service.storageBudget.root,ioControls.device)'),
+  proof=at('otherBootProof=STORAGE_OTHER_BOOT_PROOF'),adopt=at("adoptDeadLock({mode:'STARTUP'"),line=at('storage lock at startup'),
+  stop=at('startupLock.failStop===true)throw'),cgroup=at('await prepareCgroupIo(');
+ assert.ok(owner<device&&device<proof&&proof<adopt&&adopt<line&&line<stop&&stop<cgroup,'order');
+ // The proof is set only inside the successful device check, and never without I/O controls.
+ assert.ok(code.includes('if(ioControls)try{await assertIoStorageDevice(service.storageBudget.root,ioControls.device);otherBootProof=STORAGE_OTHER_BOOT_PROOF;}catch{}'));
+ assert.equal(code.split('adoptDeadLock(').length,2,'one call site');
+ // The journal line carries the closed label only, and the online fail-stop handler is registered once.
+ assert.ok(code.includes("console.log('Quant research storage lock at startup: '+(STORAGE_LOCK_ADOPT_LABELS.includes(startupLock.label)?startupLock.label:'FAILED'))"));
+ assert.equal(code.split('setQuantIoFailStopHandler(').length,2,'one registration');
+ assert.ok(code.includes('process.exitCode=1'));
 });
 
 test('the PROFILE V2 terminal log keeps every listed reason and maps any other reason to UNKNOWN',{timeout:10000},async()=>{

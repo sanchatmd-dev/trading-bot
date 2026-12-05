@@ -10,7 +10,7 @@ import {validateBackfillState} from '../quant-research/foundation-contract.js';
 import {buildProfile,authorizeProfileV2Stop} from './quant-profile.js';
 import {assertQuantStorageOwner} from './quant-storage-retention.js';
 import {canReleaseQuantIo,QUANT_IO_DIAGNOSTIC_REASONS,QUANT_IO_TERMINAL_STAGES,QUANT_IO_CLEANUP_STATES,
- QUANT_IO_CLEANUP_CAUSES,QUANT_IO_DIAGNOSTIC_MAX_MS} from './quant-io-runtime.js';
+ QUANT_IO_CLEANUP_CAUSES,QUANT_IO_LOCK_BREAK_STATES,QUANT_IO_START_ABORTS,QUANT_IO_DIAGNOSTIC_MAX_MS} from './quant-io-runtime.js';
 import {sanitizeProfileChildDiagnostic} from '../quant-research/profile-child-diagnostic.js';
 import {validateBar} from './pine-bridge-market.js';
 import {resolveHistoricalPreflight} from '../quant-research/preflight-resolver.js';
@@ -382,11 +382,14 @@ export class QuantResearchFoundationWorker extends QuantResearchWorker {
       if(typeof source[field]==='boolean')stop[field]=source[field];
      if(QUANT_IO_CLEANUP_STATES.includes(source.cleanup))stop.cleanup=source.cleanup;
      if(QUANT_IO_CLEANUP_CAUSES.includes(source.cleanupCause))stop.cleanupCause=source.cleanupCause;
+     if(QUANT_IO_LOCK_BREAK_STATES.includes(source.lockBreak))stop.lockBreak=source.lockBreak;
      for(const field of ['stopMs','cleanupMs'])
       if(Number.isSafeInteger(source[field])&&source[field]>=0&&source[field]<=QUANT_IO_DIAGNOSTIC_MAX_MS)stop[field]=source[field];
      if(Object.keys(stop).length)record.stop=stop;
     }
    }
+   // F3d: set only when start() failed before the spawn was invoked.
+   if(QUANT_IO_START_ABORTS.includes(terminalDiagnostic?.startAbort))record.startAbort=terminalDiagnostic.startAbort;
    if(childDiagnostic)record.childDiagnostic=sanitizeProfileChildDiagnostic(childDiagnostic);
    logged=true;try{this.terminalLog(JSON.stringify(record));}catch{}
   };

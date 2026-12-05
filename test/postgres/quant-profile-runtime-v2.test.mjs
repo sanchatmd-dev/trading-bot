@@ -898,3 +898,121 @@ test('terminal diagnostic callback omits arbitrary metadata and cannot change re
   assert.equal(logs[0].drainMs,19);assert.equal(logs[0].barrierMs,3);assert.ok(logs[0].elapsedMs>=0);
   assert.equal((await jobRow()).status,'CANCELLED');assert.equal((await ledgerRows())[0].state.operations[0].status,'CRASHED');
 });
+
+// ---- F2/F3 (P2): the J1 case end to end, the lock gate refusal and the pre-spawn abort in the product worker ----
+// The fake handle's stop() stands for the launcher after the physical stop: it runs the real StorageBudget adoption of the
+// child's lock (ONLINE_CHILD, bound to pid 4242 and ticks 12345), then the readiness release, and builds the F2/F3 stop proof.
+// The launcher's own glue (identity, labels, latch, gate) is covered row by row in test/quant-io-runtime-launcher.test.js.
+const LOCK_BOOT='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',LOCK_NS='pid:[4026531836]',LOCK_TOKEN='11111111-1111-4111-8111-111111111111';
+async function lockWorldBudget(t){
+  const lockRoot=await fs.mkdtemp(path.join(os.tmpdir(),'profile-lock-pg-'));
+  t.after(()=>fs.rm(lockRoot,{recursive:true,force:true}));
+  const alive=new Set();
+  const errno=code=>Object.assign(new Error(code),{code});
+  const lockBudget=new StorageBudget({root:lockRoot,diskQuotaBytes:32*1024*1024,tempQuotaBytes:16*1024*1024,freeFloorBytes:0,seams:{
+    getpid:()=>7000,getuid:()=>1000,
+    readSelfStat:async()=>`7000 (node) S ${Array.from({length:18},()=>'0').join(' ')} 5000 0 0`,
+    readBootId:async()=>LOCK_BOOT+'\n',readPidNs:async()=>LOCK_NS,
+    procLstat:async pid=>{if(alive.has(pid))return {};throw errno('ENOENT');},
+    kill:pid=>{if(!alive.has(pid))throw errno('ESRCH');return true;},
+    lstat:async file=>{
+      const stat=await fs.lstat(file);
+      if(path.basename(file)!=='.storage-lock')return stat;
+      return Object.assign(Object.create(Object.getPrototypeOf(stat)),stat,{uid:1000,mode:(stat.mode&~0o777)|0o700});
+    },
+    sleep:async()=>{}}});
+  const lock=path.join(lockRoot,'.storage-lock');
+  const plant=async()=>{
+    await fs.mkdir(lock);
+    await fs.writeFile(path.join(lock,'owner.json'),JSON.stringify({v:2,pid:4242,createdAt:1700000000000,token:LOCK_TOKEN,
+      startTicks:'12345',bootId:LOCK_BOOT,pidNs:LOCK_NS}));
+  };
+  const exists=async()=>fs.lstat(lock).then(()=>true,()=>false);
+  return {lockBudget,alive,plant,exists,lock};
+}
+/** Replaces the fake handle's stop with the F2b flow over the fixture's real lock. */
+async function armLockBreak(fixture){
+  const readiness=await fixture.lockBudget.reserve({diskBytes:4096,tempBytes:4096,pendingName:'.pending-'+randomUUID(),
+    purpose:'quant-io-readiness-v1'});
+  let proof=null;
+  launcherHandle.stop=async()=>{
+    if(proof)return proof;
+    const adopted=await fixture.lockBudget.adoptDeadLock({mode:'ONLINE_CHILD',bind:{pid:4242,startTicks:'12345'}});
+    let cleanup='DONE',cleanupCause='NONE';
+    try{await readiness.release();}catch(error){cleanup='FAILED';cleanupCause=error.code==='STORAGE_LOCKED'?'RELEASE_LOCKED':'RELEASE_FAILED';}
+    stops++;events.push('stop');
+    proof=Object.freeze({unitName:quantIoUnitName(claimed.job_id,operationId),launcherClosed:true,startRegistered:true,
+      pendingStartsExcluded:true,unitStopped:true,physicalStopped:true,cleanup,cleanupCause,lockBreak:adopted.label,
+      stopMs:3,cleanupMs:4,stage:'CLEANUP'});
+    return proof;
+  };
+}
+
+test('F2/F3 J1: an owner cancel whose child died holding the lock ends CANCELLED with lockBreak ADOPTED and cleanup DONE',{timeout:20000},async t=>{
+  const fixture=await lockWorldBudget(t);
+  const f=await productWorker();terminal={};holdResult=true;
+  const tick=f.worker.tick();await until(()=>launcherHandle&&deliverFrame!==null);
+  await armLockBreak(fixture);
+  await fixture.plant();
+  await scheduler.cancel(claimed.owner_id,claimed.job_id);
+  await tick;
+  assert.equal(f.logs.length,1);
+  const job=await jobRow();
+  assert.equal(job.status,'CANCELLED');assert.equal(job.result,null);
+  assert.equal((await launchRows())[0].state,'STOP_PROVEN');
+  assert.deepEqual(await canReleaseQuantIo(db,(await db.query('SELECT * FROM quant_foundation_jobs WHERE job_id=$1',[claimed.job_id])).rows[0]),{ok:true});
+  const record=f.logs[0];
+  assert.equal(record.proof,'MEASURED_FINAL_SETTLED');
+  // After F3a a measured cancel logs terminalReason COMPLETE; the run error says why the run ended (AM-6b).
+  assert.equal(record.terminalReason,'COMPLETE');assert.equal(typeof record.runError,'string');
+  assert.equal(record.stop.lockBreak,'ADOPTED');assert.equal(record.stop.cleanup,'DONE');
+  assert.equal(record.stop.cleanupCause,'NONE');assert.equal(record.stop.physicalStopped,true);
+  assert.equal(Object.hasOwn(record,'startAbort'),false);
+  assert.equal(await fixture.exists(),false);
+  // The next job's reservation goes through at once.
+  const next=await fixture.lockBudget.reserve({diskBytes:4096,tempBytes:4096,pendingName:'.pending-'+randomUUID(),purpose:'quant-io-readiness-v1'});
+  await next.release();
+});
+
+test('F2/F3 J1 negative: a reused live owner pid is OWNER_ALIVE, cleanup fails RELEASE_LOCKED, and the job still ends CANCELLED',{timeout:20000},async t=>{
+  const fixture=await lockWorldBudget(t);
+  const f=await productWorker();terminal={};holdResult=true;
+  const tick=f.worker.tick();await until(()=>launcherHandle&&deliverFrame!==null);
+  await armLockBreak(fixture);
+  await fixture.plant();fixture.alive.add(4242);
+  await scheduler.cancel(claimed.owner_id,claimed.job_id);
+  await tick;
+  assert.equal(f.logs.length,1);
+  assert.equal((await jobRow()).status,'CANCELLED');assert.equal((await launchRows())[0].state,'STOP_PROVEN');
+  assert.equal(f.logs[0].proof,'MEASURED_FINAL_SETTLED');
+  assert.equal(f.logs[0].stop.lockBreak,'OWNER_ALIVE');assert.equal(f.logs[0].stop.cleanup,'FAILED');
+  assert.equal(f.logs[0].stop.cleanupCause,'RELEASE_LOCKED');
+  assert.equal(await fixture.exists(),true,'a live owner is never broken');
+});
+
+for(const cause of ['STORAGE_LOCK_SUSPECT','STORAGE_LOCK_STALE','STORAGE_LOCK_FAILED']){
+  test('F3b: a '+cause+' gate refusal writes nothing and the job ends CANCELLED through reconcile (R-14)',{timeout:20000},async()=>{
+    const f=await productWorker();adapter.launcher.assertDrainHost=async()=>{throw hostRefusal(cause);};
+    await f.worker.tick();
+    assert.equal(launches,0);assert.equal((await ledgerRows()).length,0);assert.equal((await launchRows()).length,0);
+    assert.equal((await jobRow()).status,'CANCELLED');assert.equal((await jobRow()).result,null);
+    assert.equal(f.logs.length,1);assert.equal(f.logs[0].reason,'QUANT_IO_LAUNCH_CONFIGURATION_REQUIRED');
+    assert.equal(Object.hasOwn(f.logs[0],'startAbort'),false);
+  });
+}
+
+test('F3d in the product worker: a prepare() failure before the spawn ends CANCELLED, the allowance is charged and startAbort is logged',{timeout:20000},async()=>{
+  const f=await productWorker();
+  adapter.launcher.prepare=async()=>{throw Object.assign(Error('STORAGE_LOCKED'),{code:'STORAGE_LOCKED'});};
+  await f.worker.tick();
+  assert.equal(launches,0);
+  const job=await jobRow();
+  assert.equal(job.status,'CANCELLED');assert.equal(job.result,null);
+  assert.equal((await launchRows())[0].state,'STOP_PROVEN');
+  const operation=(await ledgerRows())[0].state.operations[0];
+  assert.equal(operation.status,'CRASHED');
+  assert.equal(f.logs.length,1);
+  assert.equal(f.logs[0].startAbort,'STOP_PROVEN_NO_SPAWN');assert.equal(f.logs[0].proof,'UNKNOWN_FINAL_CHARGED');
+  assert.equal(f.logs[0].runError,'OTHER');assert.equal(Object.hasOwn(f.logs[0],'stop'),false);
+  assert.equal(adapter.io.startAborts.size,0);
+});
