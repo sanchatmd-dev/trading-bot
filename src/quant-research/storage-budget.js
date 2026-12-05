@@ -117,7 +117,10 @@ const defaultSeams={
 };
 const SEAM_NAMES=Object.freeze(Object.keys(defaultSeams));
 const IDENTITY_SEAMS=['readSelfStat','readBootId','readPidNs','getpid'];
-let processIdentity=null; // One read per process for the real defaults.
+// One identity cache per process for the real defaults. Only non-null fields are kept: a field that could not be read is read again
+// on the next call (SB752 ruling 1 F), so one failed /proc read never fixes a null identity for the life of the process.
+const emptyIdentity=()=>({pid:null,startTicks:null,bootId:null,pidNs:null});
+const processIdentity=emptyIdentity();
 
 const mutexTails=new Map();
 async function withRootMutex(root,work) {
@@ -148,7 +151,7 @@ export class StorageBudget {
     this.tempQuotaBytes=tempQuotaBytes;
     this.freeFloorBytes=freeFloorBytes;
     this.#fs=Object.freeze({...defaultSeams,...seams});
-    this.#identity=seams&&IDENTITY_SEAMS.some(key=>Object.hasOwn(seams,key))?undefined:null;
+    this.#identity=seams&&IDENTITY_SEAMS.some(key=>Object.hasOwn(seams,key))?emptyIdentity():null;
   }
   get #lock(){return path.join(this.root,lockName);}
   async ready() {
@@ -159,22 +162,23 @@ export class StorageBudget {
       if(!stat.isDirectory()||stat.isSymbolicLink())throw fail('STORAGE_UNSAFE_PATH');
     }
   }
-  /** This process: pid, start ticks, boot id, pid namespace. Read once and cached; unreadable values are null. */
+  /**
+   * This process: pid, start ticks, boot id, pid namespace. Unreadable values are null. Only non-null fields are cached (process-wide
+   * for the real defaults, per instance when an identity seam is passed); a null field is read again on the next call.
+   */
   async selfIdentity() {
-    const perInstance=this.#identity!==null;
-    if(!perInstance&&processIdentity)return processIdentity;
-    if(perInstance&&this.#identity)return this.#identity;
-    const fs=this.#fs;
-    const bootId=(await tryRead(()=>fs.readBootId()))?.toString().trim();
-    const pidNs=await tryRead(()=>fs.readPidNs());
-    const identity=Object.freeze({
-      pid:fs.getpid(),
-      startTicks:startTicksOf(await tryRead(()=>fs.readSelfStat())),
-      bootId:UUID_TEXT.test(bootId??'')?bootId:null,
-      pidNs:typeof pidNs==='string'&&PIDNS_TEXT.test(pidNs)?pidNs:null
-    });
-    if(perInstance)this.#identity=identity;else processIdentity=identity;
-    return identity;
+    const fs=this.#fs,cache=this.#identity??processIdentity;
+    if(cache.pid===null)cache.pid=fs.getpid()??null;
+    if(cache.startTicks===null)cache.startTicks=startTicksOf(await tryRead(()=>fs.readSelfStat()));
+    if(cache.bootId===null) {
+      const bootId=(await tryRead(()=>fs.readBootId()))?.toString().trim();
+      cache.bootId=UUID_TEXT.test(bootId??'')?bootId:null;
+    }
+    if(cache.pidNs===null) {
+      const pidNs=await tryRead(()=>fs.readPidNs());
+      cache.pidNs=typeof pidNs==='string'&&PIDNS_TEXT.test(pidNs)?pidNs:null;
+    }
+    return Object.freeze({...cache});
   }
   async #ownerRecord(token) {
     const self=await this.selfIdentity();
@@ -194,17 +198,30 @@ export class StorageBudget {
    * The own pid is ALIVE first. A version 2 owner from another boot (both boot ids valid lowercase UUIDs, different) is DEAD with
    * no pid read only when the caller passes otherBootProof=STORAGE_OTHER_BOOT_PROOF; without the proof it is UNKNOWN, because a
    * boot change proves nothing about a root that might be shared (SB742 P3-4). Never throws, also on a null argument.
+   * A version 2 owner whose boot id or pid namespace is null is UNKNOWN here, in every online mode.
    */
-  async ownerState(owner,options) {
+  async ownerState(owner,options) {return this.#ownerState(owner,options,false);}
+  /**
+   * Rule L with one OFFLINE extension (SB752 ruling 1 F): with offline=true, a version 2 owner field that is null
+   * (the owner could not read its own identity when it took the lock) skips only its own check; a non-null boot id or pid namespace is
+   * still checked as online (other boot is DEAD only with the proof, another namespace is UNKNOWN). The pid read then applies as for version 1: lstat('/proc/<pid>') ENOENT and
+   * kill(pid,0) ESRCH are both required for DEAD. Only adoptDeadLock mode OFFLINE passes it, under the all-writers-stopped guard.
+   */
+  async #ownerState(owner,options,offline) {
     try {
       const {otherBootProof}=options??{};
       if(!owner||typeof owner!=='object')return 'UNKNOWN';
       const self=await this.selfIdentity();
       if(owner.pid===self.pid)return 'ALIVE';
       if(owner.v===2) {
-        if(!UUID_TEXT.test(owner.bootId??'')||!UUID_TEXT.test(self.bootId??''))return 'UNKNOWN';
-        if(owner.bootId!==self.bootId)return otherBootProof===STORAGE_OTHER_BOOT_PROOF?'DEAD':'UNKNOWN';
-        if(!owner.pidNs||!self.pidNs||owner.pidNs!==self.pidNs)return 'UNKNOWN';
+        // Online: both fields are required. Offline: only a check whose OWNER field is null is skipped (SB753 ruling 2).
+        if(!offline||owner.bootId!==null) {
+          if(!UUID_TEXT.test(owner.bootId??'')||!UUID_TEXT.test(self.bootId??''))return 'UNKNOWN';
+          if(owner.bootId!==self.bootId)return otherBootProof===STORAGE_OTHER_BOOT_PROOF?'DEAD':'UNKNOWN';
+        }
+        if(!offline||owner.pidNs!==null) {
+          if(!owner.pidNs||!self.pidNs||owner.pidNs!==self.pidNs)return 'UNKNOWN';
+        }
       }
       return await this.#pidState(owner.pid);
     } catch {return 'UNKNOWN';}
@@ -400,12 +417,12 @@ export class StorageBudget {
         owner.bootId===null||owner.bootId!==self.bootId||owner.pidNs===null||owner.pidNs!==self.pidNs)return done('NOT_ELIGIBLE_OWNER');
     }
     // A5: the owner is dead, and so is every earlier adopter.
-    const state=await this.ownerState(owner,{otherBootProof});
+    const state=await this.#ownerState(owner,{otherBootProof},!online);
     if(state==='ALIVE')return done('OWNER_ALIVE');
     if(state!=='DEAD')return done('OWNER_UNKNOWN');
     for(const name of form.leftovers) {
       const earlier=await readOwnerFile(fs,path.join(lock,name));
-      if(earlier.form==='VERSION_2'&&await this.ownerState(earlier.owner,{otherBootProof})==='DEAD')continue;
+      if(earlier.form==='VERSION_2'&&await this.#ownerState(earlier.owner,{otherBootProof},!online)==='DEAD')continue;
       // OFFLINE only: under the all-writers-stopped guard no adopter is alive, so an old torn record is a dead adopter's (SB742 P3-2).
       if(!online&&(earlier.form==='EMPTY'||earlier.form==='UNPARSEABLE')&&await this.#agedPlainFile(path.join(lock,name)))continue;
       return done('NOT_ELIGIBLE_FORM');
@@ -422,7 +439,7 @@ export class StorageBudget {
     const again=await readOwnerFile(fs,ownerFile);
     if(again.owner?.token!==owner.token){await dropAdopt();return done('TOKEN_CHANGED');}
     // A8: second liveness read right before the replace.
-    const second=await this.ownerState(owner,{otherBootProof});
+    const second=await this.#ownerState(owner,{otherBootProof},!online);
     if(second!=='DEAD'){await dropAdopt();return done(second==='ALIVE'?'OWNER_ALIVE':'OWNER_UNKNOWN');}
     // A9: atomic replace. The lock directory stays in place.
     try {
