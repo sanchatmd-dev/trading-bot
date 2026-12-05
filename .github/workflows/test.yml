@@ -134,6 +134,29 @@ jobs:
             n=$((n + 1)); k="${kc%%:*}"; c="${kc##*:}"
             line=$(sed -n "${n}p" "$f")
             if printf '%s\n' "$line" | grep -qE "^${k}=[A-Za-z0-9_.,:/<>-]{1,${c}}\$"; then
+              # GitHub keeps at most 10 notice annotations per step: this step publishes lines 1 to 8, the next step lines 9 to 16.
+              if [ "$n" -le 8 ]; then
+                echo "::notice title=SYSTEMD_PROBE ${{ matrix.os }} ${k}::${line}"
+              fi
+            else
+              echo "::error title=SYSTEMD_PROBE ${{ matrix.os }}::bad ${k} line"
+              exit 1
+            fi
+          done
+      - name: Publish the F2 probe records
+        if: always()
+        run: |
+          f="$RUNNER_TEMP/systemd-probe.txt"
+          set -- F2ROWS:300 OWNER_V2:400 OWNER_V2N:400 FORM_NEW:1000 FORM_OLD:1000 FORM_TMP:1000 FORM_PAIR:1000 FORM_ADOPT:1000
+          if [ ! -f "$f" ] || [ "$(wc -l < "$f")" -ne 16 ]; then
+            echo "::error title=SYSTEMD_PROBE ${{ matrix.os }}::no sanitized F2 summary"
+            exit 1
+          fi
+          n=8
+          for kc in "$@"; do
+            n=$((n + 1)); k="${kc%%:*}"; c="${kc##*:}"
+            line=$(sed -n "${n}p" "$f")
+            if printf '%s\n' "$line" | grep -qE "^${k}=[A-Za-z0-9_.,:/<>-]{1,${c}}\$"; then
               echo "::notice title=SYSTEMD_PROBE ${{ matrix.os }} ${k}::${line}"
             else
               echo "::error title=SYSTEMD_PROBE ${{ matrix.os }}::bad ${k} line"
