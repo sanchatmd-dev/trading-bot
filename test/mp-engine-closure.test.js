@@ -47,17 +47,19 @@ const RUNTIME_ROOTS = ['src/postgres/quant-research-main.js', 'src/quant-researc
  * F2/F3 hardening P6 and P6b (2026-12-06, SB752 ruling 1 and SB753 ruling 2; storage-budget.js and io-runtime-launcher.js changed). Old to new: foundation 66ae7ab49e01... to 8121afebf3aa...; ingestion b9fdb436147b... to 0e1355eb4a17...;
  * pf2_engine 4e90bfd72631... to e501e382cd89...; fixed_eval adc9ed3a17e6... to 6e3594bc5800...; mp-combined c10df8ed9316... to 6beb1883e9f3....
  * Unchanged: legacy a6be760ef6c7..., pf2_evaluator 3fb2d465215e..., trace 833e4c1e8eda..., mp-package-trace d2c4f358af62.... */
+/* F2/F3 hardening P6c (2026-12-06, SB754 ruling 2; io-runtime-launcher.js changed: the lock gate re-checks the fail-stop flag before it passes). Old to new: foundation 8121afebf3aa... to f2d844009c68...; ingestion 0e1355eb4a17... to cf63e3e48334...;
+ * pf2_engine e501e382cd89... to a21e19b610c8...; fixed_eval 6e3594bc5800... to c741a34ceb2e...; mp-combined 6beb1883e9f3... to 640ab0e74615.... Unchanged: legacy, pf2_evaluator, trace, mp-package-trace. */
 const BASE_HASHES = Object.freeze({
   legacy: 'a6be760ef6c72a8f8739ac43382de3d0e69fd4070697ddafd9bca012607f97f9',
-  foundation: '8121afebf3aa15220649fb67ab0d8669fdd6d7d38f0540b39ed02e10829220ca',
-  ingestion: '0e1355eb4a171c12f29a631d918c5e2bb0c20b65a35796b06dc5f7edcda02896',
-  pf2_engine: 'e501e382cd89c1b11bc4e14d9789fd7c84f20c286bfa8dfc84f7b1121f1aea52',
+  foundation: 'f2d844009c68aff6c67d50897f59a9bf5a2bcab348228c3ce9058ec5038be061',
+  ingestion: 'cf63e3e48334f57e2adcb4d3fe8f4b8890dc731bb81445119ca07eb5989da04e',
+  pf2_engine: 'a21e19b610c86c7a3d9216251ee616b9f99cb8b0401cee8109ce2e805321dae3',
   pf2_evaluator: '3fb2d465215ea2473aaa5d5e458d18fcd526aea239348063a3372e661d630ada',
-  fixed_eval: '6e3594bc58003a265ca89d70272a92de3b0c0488d60de6b3b47206be7c93d484'
+  fixed_eval: 'c741a34ceb2edccc645d4557d0165a37060daac0407fee5ee869d648ba88d41d'
 });
 /** L8-W: the multi-Pine combined closure pin (it rotates with the shared runtime manifest) and the two closures that must stay unchanged. */
 const OTHER_HASHES = Object.freeze({
-  mp_combined: '6beb1883e9f3d4e085c0f7238709689a233f2b548f968ac16f89d019c2182f93',
+  mp_combined: '640ab0e746158d4dee77ca283245a40bda77848a6584d5a6dc547bfff595039c',
   trace: '833e4c1e8eda2de2e63084aeec6ecbf7cad8538d8860f22f53a7b758113a6ab2',
   mp_package_trace: 'd2c4f358af62b70ea3269282711c1a5444d7b1bf7b0f218fa9d1e6192fd1c2ed'
 });
