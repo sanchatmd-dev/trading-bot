@@ -517,7 +517,82 @@ test('R-11 other-boot rule (SB742 P3-4): a version 2 owner from another boot is 
   assert.equal(await budget.ownerState(v2Owner(),proof),'ALIVE','same boot: the pid is read');
   assert.equal(await budget.ownerState(v1Owner(),proof),'ALIVE','version 1 has no boot id');
   assert.equal(await budgetFor(root,makeWorld({boot:null})).ownerState(other,proof),'UNKNOWN','reader boot id unreadable');
-  assert.equal(await budget.ownerState(v2Owner({bootId:BOOT_B,pid:7000}),proof),'ALIVE','own pid first');
+  // P8 (SB761 O-F2-5, amends SB742 D10): the own pid with another valid boot id is a reused pid, not ALIVE. Rows below.
+  assert.equal(await budget.ownerState(v2Owner({bootId:BOOT_B,pid:7000}),proof),'DEAD','own pid, other valid boot, with the proof');
+});
+
+test('P8 (SB761 O-F2-5): the own pid with another valid boot id follows the other-boot rule; every other own-pid case stays ALIVE',async t=>{
+  const proof={otherBootProof:STORAGE_OTHER_BOOT_PROOF};
+  const ownPid=bootId=>v2Owner({pid:7000,bootId});
+  // Row 1: own pid, other valid boot, with the proof: ADOPTED, and no pid is read.
+  for(const mode of ['STARTUP','GATE','OFFLINE']) {
+    const state=await adoptFixture(t,{owner:ownPid(BOOT_B)});
+    const result=await state.budget.adoptDeadLock({mode,otherBootProof:STORAGE_OTHER_BOOT_PROOF});
+    assert.equal(result.label,'ADOPTED','row 1: '+mode);
+    assert.deepEqual([state.world.procCalls,state.world.killCalls],[[],[]],'row 1: no pid read, '+mode);
+    assert.deepEqual(await rootNames(state.root),['.storage-reservations'],'row 1: the lock is gone, '+mode);
+  }
+  // Row 2: the same without the proof: OWNER_UNKNOWN, nothing is written, no pid read.
+  for(const options of [{mode:'STARTUP'},{mode:'GATE',otherBootProof:'nope'},{mode:'OFFLINE'},{mode:'OFFLINE',otherBootProof:true}]) {
+    const state=await adoptFixture(t,{owner:ownPid(BOOT_B)});
+    assert.equal((await state.budget.adoptDeadLock(options)).label,'OWNER_UNKNOWN','row 2: '+options.mode);
+    assert.deepEqual([state.world.procCalls,state.world.killCalls],[[],[]],'row 2: no pid read');
+    assert.equal(await lockToken(state.root),TOKEN_DEAD,'row 2: the lock stays');
+  }
+  // Row 3: own pid, same boot: OWNER_ALIVE, online and OFFLINE, no pid read.
+  for(const mode of ['STARTUP','GATE','OFFLINE']) {
+    const state=await adoptFixture(t,{owner:ownPid(BOOT_A)});
+    assert.equal((await state.budget.adoptDeadLock({mode,otherBootProof:STORAGE_OTHER_BOOT_PROOF})).label,'OWNER_ALIVE','row 3: '+mode);
+    assert.deepEqual([state.world.procCalls,state.world.killCalls],[[],[]],'row 3: ALIVE needs no pid read');
+    assert.equal(await lockToken(state.root),TOKEN_DEAD,'row 3: the lock stays');
+  }
+  // Row 4: own pid, owner boot id null or invalid: OWNER_ALIVE, online and OFFLINE, with and without the proof.
+  for(const mode of ['STARTUP','OFFLINE']) {
+    for(const otherBootProof of [undefined,STORAGE_OTHER_BOOT_PROOF]) {
+      const state=await adoptFixture(t,{owner:ownPid(null)});
+      assert.equal((await state.budget.adoptDeadLock({mode,otherBootProof})).label,'OWNER_ALIVE','row 4: null owner boot id '+mode+' '+String(otherBootProof));
+      assert.equal(await lockToken(state.root),TOKEN_DEAD);
+    }
+  }
+  // An invalid owner boot id never parses as an owner form (adoption answers NOT_ELIGIBLE_FORM); the public ownerState still reads ALIVE.
+  {
+    const {root}=await fixture(t);
+    const world=makeWorld();
+    const budget=budgetFor(root,world);
+    for(const bad of [null,undefined,BOOT_B.toUpperCase(),'not-a-uuid','',42])for(const options of [undefined,proof])assert.equal(await budget.ownerState(ownPid(bad),options),'ALIVE','row 4: '+String(bad));
+    assert.deepEqual([world.procCalls,world.killCalls],[[],[]]);
+  }
+  // Row 4 (our side): our own boot id is unreadable or invalid, the owner has a valid other one.
+  for(const boot of [null,BOOT_B.toUpperCase()]) {
+    for(const mode of ['STARTUP','OFFLINE']) {
+      const state=await adoptFixture(t,{owner:ownPid(BOOT_B),worldExtra:{boot}});
+      assert.equal((await state.budget.adoptDeadLock({mode,otherBootProof:STORAGE_OTHER_BOOT_PROOF})).label,'OWNER_ALIVE','row 4: our boot '+String(boot)+' '+mode);
+      assert.equal(await lockToken(state.root),TOKEN_DEAD);
+    }
+  }
+  // Row 5: own pid, version 1 owner: ALIVE, with and without the proof.
+  {
+    const {root}=await fixture(t);
+    const budget=budgetFor(root,makeWorld());
+    for(const options of [undefined,proof])assert.equal(await budget.ownerState(v1Owner({pid:7000}),options),'ALIVE','row 5');
+    const state=await adoptFixture(t,{owner:v1Owner({pid:7000})});
+    for(const otherBootProof of [undefined,STORAGE_OTHER_BOOT_PROOF])assert.equal((await state.budget.adoptDeadLock({mode:'OFFLINE',otherBootProof})).label,'OWNER_ALIVE','row 5: OFFLINE adoption of a version 1 own-pid owner');
+    assert.equal(await lockToken(state.root),TOKEN_DEAD,'row 5: the lock stays');
+  }
+  // Row 6: public ownerState and readLockState for rows 1 and 2.
+  {
+    const {root}=await fixture(t);
+    const world=makeWorld();
+    const budget=budgetFor(root,world);
+    assert.equal(await budget.ownerState(ownPid(BOOT_B),proof),'DEAD','row 6: with the proof');
+    assert.equal(await budget.ownerState(ownPid(BOOT_B)),'UNKNOWN','row 6: without the proof');
+    assert.equal(await budget.ownerState(ownPid(BOOT_B),{otherBootProof:'LOCAL_DEVICE'}),'UNKNOWN','row 6: a wrong label');
+    assert.equal(await budget.ownerState(ownPid(BOOT_A),proof),'ALIVE','row 6: same boot');
+    assert.deepEqual([world.procCalls,world.killCalls],[[],[]],'row 6: no pid read');
+    const state=await adoptFixture(t,{owner:ownPid(BOOT_B)});
+    assert.equal((await state.budget.readLockState()).ownerState,'UNKNOWN','row 6: readLockState without the proof');
+    assert.equal((await state.budget.readLockState({otherBootProof:STORAGE_OTHER_BOOT_PROOF})).ownerState,'DEAD','row 6: readLockState with the proof');
+  }
 });
 
 test('acquisition stages an owner record and takes the lock by rename; unlock is a rename',async t=>{

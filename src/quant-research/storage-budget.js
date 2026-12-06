@@ -195,7 +195,10 @@ export class StorageBudget {
   }
   /**
    * Rule L. Returns DEAD, ALIVE or UNKNOWN for a parsed owner record.
-   * The own pid is ALIVE first. A version 2 owner from another boot (both boot ids valid lowercase UUIDs, different) is DEAD with
+   * The own pid is ALIVE first, with one exception (P8, SB761 O-F2-5, amends SB742 D10): when the pid matches ours, the owner is version 2,
+   * and both boot ids are valid lowercase UUIDs that differ, the pid was reused after a reboot. The own-pid guard does not apply; the
+   * owner follows the other-boot rule below. Every other own-pid case stays ALIVE: the same boot id, a null, invalid or missing boot id
+   * on either side, and version 1 owners. A version 2 owner from another boot (both boot ids valid lowercase UUIDs, different) is DEAD with
    * no pid read only when the caller passes otherBootProof=STORAGE_OTHER_BOOT_PROOF; without the proof it is UNKNOWN, because a
    * boot change proves nothing about a root that might be shared (SB742 P3-4). Never throws, also on a null argument.
    * A version 2 owner whose boot id or pid namespace is null is UNKNOWN here, in every online mode.
@@ -212,7 +215,7 @@ export class StorageBudget {
       const {otherBootProof}=options??{};
       if(!owner||typeof owner!=='object')return 'UNKNOWN';
       const self=await this.selfIdentity();
-      if(owner.pid===self.pid)return 'ALIVE';
+      if(owner.pid===self.pid&&!(owner.v===2&&UUID_TEXT.test(owner.bootId??'')&&UUID_TEXT.test(self.bootId??'')&&owner.bootId!==self.bootId))return 'ALIVE';
       if(owner.v===2) {
         // Online: both fields are required. Offline: only a check whose OWNER field is null is skipped (SB753 ruling 2).
         if(!offline||owner.bootId!==null) {
