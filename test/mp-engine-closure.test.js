@@ -49,17 +49,19 @@ const RUNTIME_ROOTS = ['src/postgres/quant-research-main.js', 'src/quant-researc
  * Unchanged: legacy a6be760ef6c7..., pf2_evaluator 3fb2d465215e..., trace 833e4c1e8eda..., mp-package-trace d2c4f358af62.... */
 /* F2/F3 hardening P6c (2026-12-06, SB754 ruling 2; io-runtime-launcher.js changed: the lock gate re-checks the fail-stop flag before it passes). Old to new: foundation 8121afebf3aa... to f2d844009c68...; ingestion 0e1355eb4a17... to cf63e3e48334...;
  * pf2_engine e501e382cd89... to a21e19b610c8...; fixed_eval 6e3594bc5800... to c741a34ceb2e...; mp-combined 6beb1883e9f3... to 640ab0e74615.... Unchanged: legacy, pf2_evaluator, trace, mp-package-trace. */
+/* F2/F3 hardening P8 (2026-12-06, SB761 owner answer O-F2-5; storage-budget.js changed: the own pid with another valid boot id follows the other-boot rule). Old to new: foundation f2d844009c68... to 1dff57df3b38...; ingestion cf63e3e48334... to ac7ded879b31...;
+ * pf2_engine a21e19b610c8... to 4c671aea80d6...; fixed_eval c741a34ceb2e... to e30d8e80dde5...; mp-combined 640ab0e74615... to f318f0f0b69d.... Unchanged: legacy, pf2_evaluator, trace, mp-package-trace. */
 const BASE_HASHES = Object.freeze({
   legacy: 'a6be760ef6c72a8f8739ac43382de3d0e69fd4070697ddafd9bca012607f97f9',
-  foundation: 'f2d844009c68aff6c67d50897f59a9bf5a2bcab348228c3ce9058ec5038be061',
-  ingestion: 'cf63e3e48334f57e2adcb4d3fe8f4b8890dc731bb81445119ca07eb5989da04e',
-  pf2_engine: 'a21e19b610c86c7a3d9216251ee616b9f99cb8b0401cee8109ce2e805321dae3',
+  foundation: '1dff57df3b38364bcb68c5987eb96f9e74de05ff41179bd265bea3a3e61fa621',
+  ingestion: 'ac7ded879b31205b281d9cdef0f980164eade0f0864f4e621c457bdfc12fa851',
+  pf2_engine: '4c671aea80d672679d3799bc6654e97597d273a13ba6a8faa9ba826ebcf0566b',
   pf2_evaluator: '3fb2d465215ea2473aaa5d5e458d18fcd526aea239348063a3372e661d630ada',
-  fixed_eval: 'c741a34ceb2edccc645d4557d0165a37060daac0407fee5ee869d648ba88d41d'
+  fixed_eval: 'e30d8e80dde5e3d652c79d3a147e4b6656a6f94da36fac54ce7d9d8643bef528'
 });
 /** L8-W: the multi-Pine combined closure pin (it rotates with the shared runtime manifest) and the two closures that must stay unchanged. */
 const OTHER_HASHES = Object.freeze({
-  mp_combined: '640ab0e746158d4dee77ca283245a40bda77848a6584d5a6dc547bfff595039c',
+  mp_combined: 'f318f0f0b69d3c160a79faca721c6c02fed866f6e7566e34b6615668f7ef06a1',
   trace: '833e4c1e8eda2de2e63084aeec6ecbf7cad8538d8860f22f53a7b758113a6ab2',
   mp_package_trace: 'd2c4f358af62b70ea3269282711c1a5444d7b1bf7b0f218fa9d1e6192fd1c2ed'
 });
