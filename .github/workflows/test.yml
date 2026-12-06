@@ -163,3 +163,23 @@ jobs:
               exit 1
             fi
           done
+      - name: Publish the leak probe records
+        if: always()
+        run: |
+          f="$RUNNER_TEMP/systemd-probe-leak.txt"
+          set -- LEAK_A:2000 LEAK_B:2000
+          if [ ! -f "$f" ] || [ "$(wc -l < "$f")" -ne "$#" ]; then
+            echo "::error title=SYSTEMD_PROBE ${{ matrix.os }}::no sanitized leak summary"
+            exit 1
+          fi
+          n=0
+          for kc in "$@"; do
+            n=$((n + 1)); k="${kc%%:*}"; c="${kc##*:}"
+            line=$(sed -n "${n}p" "$f")
+            if printf '%s\n' "$line" | grep -qE "^${k}=[A-Za-z0-9_.,:/<>-]{1,${c}}\$"; then
+              echo "::notice title=SYSTEMD_PROBE ${{ matrix.os }} ${k}::${line}"
+            else
+              echo "::error title=SYSTEMD_PROBE ${{ matrix.os }}::bad ${k} line"
+              exit 1
+            fi
+          done

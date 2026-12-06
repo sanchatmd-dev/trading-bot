@@ -1394,6 +1394,86 @@ async function runF2Rows(state){
 export const f2ForLocalCheck=Object.freeze({runF2Rows,F2_KEYS,F2_ROW_IDS});
 
 // ---------------------------------------------------------------------------------------------------------------
+// Packet W6-P5b (design A5.3, row B11b): the leak forms left by a killed publish. A child runs the real StorageBudget reserve and the
+// real DatasetStore publish on a temp root and is paused at one of two points, then killed with SIGKILL by this process, which reads
+// what the kill left on disk:
+//   LEAK_A  kind LEAK_AFTER_RENAME: after the publish rename, before the reserve release (dataset directory and reserve record)
+//   LEAK_B  kind LEAK_DURING_PUBLISH: before the publish rename, the reserve finished (.pending- directory and reserve record)
+// Each value is the base64url text (no padding) of one compact JSON record, decoded like the F2 records:
+//   node -e "process.stdout.write(Buffer.from(process.argv[1],'base64url'))" <value>
+// The record is {kind, point, killed, entries, files, sizes}: entries holds name, type, mode, nlink and children names of every root
+// name, files holds the text of every reserve record under .storage-reservations/, sizes holds the byte size of every file inside
+// each dataset or .pending- directory. The temp folder path is replaced by <T>. A value that would pass its cap is the token TOOLONG.
+// They go to their own file, systemd-probe-leak.txt (two lines), so the sixteen-line check of the steps above stays as it is.
+const LEAK_HELPER_URL=new URL('./helpers/storage-leak-probe-child.mjs',import.meta.url);
+const LEAK_HELPER_PATH=fileURLToPath(LEAK_HELPER_URL);
+const LEAK_KEYS=Object.freeze([['LEAK_A',2000],['LEAK_B',2000]]);
+const LEAK_SPECS=Object.freeze({
+  LEAK_A:{point:'a',kind:'LEAK_AFTER_RENAME'},
+  LEAK_B:{point:'b',kind:'LEAK_DURING_PUBLISH'},
+});
+const LEAK_DATASET_NAME=/^[a-f0-9]{64}$/;
+const LEAK_PENDING_NAME=/^\.pending-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const LEAK_LEDGER='.storage-reservations';
+function leakHelper(env){
+  const base={...(CHILD_ENV||process.env)};
+  delete base.NODE_TEST_CONTEXT;
+  return spawn(process.execPath,[LEAK_HELPER_PATH],{env:{...base,...env},stdio:['ignore','pipe','pipe']});
+}
+// The record of what is on disk now, sanitized and encoded. It fails the row when the kill point was not the one asked for.
+function leakRead(key,root){
+  const spec=LEAK_SPECS[key];
+  const names=fs.readdirSync(root).sort();
+  const datasets=names.filter(name=>LEAK_DATASET_NAME.test(name));
+  const pending=names.filter(name=>LEAK_PENDING_NAME.test(name));
+  eq(datasets.length,spec.point==='a'?1:0,`${key} dataset directories`);
+  eq(pending.length,spec.point==='a'?0:1,`${key} pending directories`);
+  ok(names.includes(LEAK_LEDGER),`${key} reserve ledger present`);
+  const ledger=path.join(root,LEAK_LEDGER);
+  const ledgerNames=fs.readdirSync(ledger).sort();
+  ok(ledgerNames.length>=1,`${key} reserve record present`);
+  const entries=names.map(name=>f2Describe(root,name).entry);
+  const files={};
+  for(const name of ledgerNames)files[`${LEAK_LEDGER}/${name}`]=f2Text(path.join(ledger,name));
+  const sizes={};
+  for(const name of [...datasets,...pending]){
+    const folder=path.join(root,name);
+    sizes[name]=Object.fromEntries(fs.readdirSync(folder).sort().map(child=>[child,fs.lstatSync(path.join(folder,child)).size]));
+  }
+  const bytes=Buffer.from(JSON.stringify({kind:spec.kind,point:spec.point,killed:'SIGKILL',entries,files,sizes}),'utf8');
+  const value=Buffer.from(bytes.toString('utf8').split(root).join('<T>'),'utf8').toString('base64url');
+  return value.length>Object.fromEntries(LEAK_KEYS)[key]?'TOOLONG':value;
+}
+async function leakRow(state,key){
+  const spec=LEAK_SPECS[key];
+  const root=f2Tmp(state,'leak-form-');
+  const child=leakHelper({LEAK_ROOT:root,LEAK_POINT:spec.point});
+  try{
+    await f2WaitLine(child,new RegExp(`PAUSED ${spec.point}`),30000);
+    child.kill('SIGKILL');
+    await Promise.race([exited(child),sleep(5000)]);
+    eq(child.signalCode,'SIGKILL',`${key} child signal`);
+    return leakRead(key,root);
+  }finally{await f2StopChild(child);}
+}
+async function runLeakRows(state){
+  state.leak=Object.fromEntries(LEAK_KEYS.map(([key])=>[key,'NOTRUN']));
+  try{
+    for(const [key] of LEAK_KEYS){
+      try{state.leak[key]=await f2Bounded(60000,()=>leakRow(state,key));}
+      catch(failure){
+        state.leak[key]='FAIL';
+        state.notes.push(`leak ${key}: ${String(failure&&failure.message||failure).slice(0,120)}`);
+      }
+    }
+  }finally{
+    for(const folder of F2_TMP.splice(0))try{fs.rmSync(folder,{recursive:true,force:true});}catch{/* the cleanup step reports a leftover */}
+  }
+}
+// Exposed for a local check of the helper and the leak capture; the test below is the only caller in the suite.
+export const leakForLocalCheck=Object.freeze({runLeakRows,LEAK_KEYS});
+
+// ---------------------------------------------------------------------------------------------------------------
 // Cleanup: stop the holder, remove every file and folder the probe made, reload. Runs in finally blocks.
 async function cleanup(){
   const attempt=async work=>{try{await work();}catch(failure){S.cleanupFailed.push(String(failure&&failure.message||failure).slice(0,100));}};
@@ -1497,6 +1577,15 @@ function summaryText(){
   const caps=Object.fromEntries([...NOTICE_KEYS,...F2_KEYS]);
   return lines.map(([key,value])=>noticeLine(key,value,caps[key])).join('');
 }
+// The two leak records (W6-P5b) have their own file, so the sixteen-line summary above is unchanged.
+function leakSummaryText(){
+  const caps=Object.fromEntries(LEAK_KEYS);
+  return LEAK_KEYS.map(([key])=>noticeLine(key,S.leak?S.leak[key]:'NOTRUN',caps[key])).join('');
+}
+function writeLeakSummary(){
+  const folder=process.env.RUNNER_TEMP||os.tmpdir();
+  fs.writeFileSync(path.join(folder,'systemd-probe-leak.txt'),leakSummaryText());
+}
 function writeSummary(){
   const folder=process.env.RUNNER_TEMP||os.tmpdir();
   fs.writeFileSync(path.join(folder,'systemd-probe.txt'),summaryText());
@@ -1525,8 +1614,10 @@ test('systemd user manager probe (SYSTEMD_PROBE=1 only)',{skip:ENABLED?false:'SY
     S.fatalDiag={stage:STAGE,obs:classify(failure)};
   }finally{
     try{await runF2Rows(S);}catch(failure){S.notes.push(`f2 rows: ${String(failure&&failure.message||failure).slice(0,120)}`);}
+    try{await runLeakRows(S);}catch(failure){S.notes.push(`leak rows: ${String(failure&&failure.message||failure).slice(0,120)}`);}
     await cleanup();
     try{writeSummary();}catch(failure){fatal=fatal||failure;}
+    try{writeLeakSummary();}catch(failure){fatal=fatal||failure;}
   }
   for(const [letter,outcome] of Object.entries(S.results))console.log(`row ${letter}: ${outcome.r}${outcome.note?` (${outcome.note})`:''}`);
   console.log(`row l: ${S.rowL.outcome} (record only)`);
@@ -1543,6 +1634,10 @@ test('systemd user manager probe (SYSTEMD_PROBE=1 only)',{skip:ENABLED?false:'SY
   for(const [id,form] of LINUX_ROW_FORMS)if(S.linux[id]!==form)problems.push(`linux row ${id}`);
   for(const id of F2_ROW_IDS)if(!S.f2||!F2_EXPECT[id](S.f2[id]))problems.push(`f2 row ${id} ${S.f2?S.f2[id]:'NOTRUN'}`);
   if(S.f2Keys)for(const [key] of F2_KEYS.slice(1))if(!/^[A-Za-z0-9_-]+$/.test(S.f2Keys[key])||['FAIL','TOOLONG','NOTRUN'].includes(S.f2Keys[key]))problems.push(`f2 key ${key} ${S.f2Keys[key]}`);
+  for(const [key] of LEAK_KEYS){
+    const value=S.leak?S.leak[key]:'NOTRUN';
+    if(!/^[A-Za-z0-9_-]+$/.test(value)||['FAIL','TOOLONG','NOTRUN'].includes(value))problems.push(`leak key ${key} ${value}`);
+  }
   if(S.cleanupFailed.length)problems.push(`cleanup: ${S.cleanupFailed.join('; ')}`);
   if(problems.length)throw new ProbeFail(problems.join(' | '));
 });
