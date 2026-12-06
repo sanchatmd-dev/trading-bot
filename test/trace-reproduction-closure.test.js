@@ -180,10 +180,11 @@ test('C1 one changed byte in any listed file rotates the hash; one dropped file 
  * FIXED_EVAL adc9ed3a17e6... to 6e3594bc5800.... LEGACY unchanged (a6be760ef6c72a8f...). */
 /* Rotated by the F2/F3 hardening P6c (2026-12-06, SB754 ruling 2): io-runtime-launcher.js changed. Old to new: FOUNDATION 8121afebf3aa... to f2d844009c68...; FIXED_EVAL 6e3594bc5800... to c741a34ceb2e.... LEGACY unchanged. */
 /* Rotated by the F2/F3 hardening P8 (2026-12-06, SB761 O-F2-5): storage-budget.js changed. Old to new: FOUNDATION f2d844009c68... to 1dff57df3b38...; FIXED_EVAL c741a34ceb2e... to e30d8e80dde5.... LEGACY unchanged. */
+/* Rotated by the F2/F3 hardening P8b (2026-12-06, SB762 ruling 4): storage-budget.js doc comment changed. Old to new: FOUNDATION 1dff57df3b38... to 98055ca742be...; FIXED_EVAL e30d8e80dde5... to 9417f18b4188.... LEGACY unchanged. */
 const BASE_HASHES = Object.freeze({
   LEGACY: 'a6be760ef6c72a8f8739ac43382de3d0e69fd4070697ddafd9bca012607f97f9',
-  FOUNDATION: '1dff57df3b38364bcb68c5987eb96f9e74de05ff41179bd265bea3a3e61fa621',
-  FIXED_EVAL: 'e30d8e80dde5e3d652c79d3a147e4b6656a6f94da36fac54ce7d9d8643bef528'});
+  FOUNDATION: '98055ca742be5d18b69f91291df3836adf1d87cb1e01a33238cf6b693b921e66',
+  FIXED_EVAL: '9417f18b41886e09bd0cc7dcd21b14e400f112d4bbec0c0962f8df54878b8afe'});
 const fixedEvalFormula = async () => hash(canonical({version: 'fixed-eval-closure-v1', files: Object.fromEntries(await Promise.all(FIXED_EVAL_ENGINE_FILES.map(async name => [name, hash(Buffer.from((await read(name)).toString('latin1').replaceAll('\r\n', '\n'), 'latin1'))])))}));
 
 test('C1 the engine hashes of the checkout equal the authorized candidate pins', async () => {

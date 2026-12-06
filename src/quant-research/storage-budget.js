@@ -201,7 +201,7 @@ export class StorageBudget {
    * on either side, and version 1 owners. A version 2 owner from another boot (both boot ids valid lowercase UUIDs, different) is DEAD with
    * no pid read only when the caller passes otherBootProof=STORAGE_OTHER_BOOT_PROOF; without the proof it is UNKNOWN, because a
    * boot change proves nothing about a root that might be shared (SB742 P3-4). Never throws, also on a null argument.
-   * A version 2 owner whose boot id or pid namespace is null is UNKNOWN here, in every online mode.
+   * Apart from the own pid (ALIVE above), a version 2 owner whose boot id or pid namespace is null is UNKNOWN here, in every online mode.
    */
   async ownerState(owner,options) {return this.#ownerState(owner,options,false);}
   /**
