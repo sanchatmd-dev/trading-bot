@@ -1,0 +1,25 @@
+# temporary, owner decision O-F2-6, remove before merge
+name: F2F3 Linux mutants (temporary)
+on:
+  push:
+    branches: [codex/f2f3-build]
+permissions:
+  contents: read
+jobs:
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci
+      - name: Check mutant finds occur exactly once
+        run: node .github/scripts/f2f3-linux-mutants.mjs --check
+      - name: Run mutants on the runner checkout
+        id: mutate
+        run: node .github/scripts/f2f3-linux-mutants.mjs --run
+      - name: Prove the checkout was restored
+        if: ${{ always() && steps.mutate.conclusion != 'skipped' }}
+        run: git diff --exit-code
