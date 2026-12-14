@@ -1821,6 +1821,8 @@ const unboundScratch=(host,answer)=>{
 };
 const orphanStats=(size=0)=>({isFile:()=>true,isSymbolicLink:()=>false,size,dev:9,ino:78});
 const absentScratch=()=>{throw enoent('scratch');};
+/** The ready loop never bound the unseen readiness file: the handle ready promise rejects after the stop. */
+const neverBound=(handle,label)=>assert.rejects(handle.ready,undefined,label);
 const unlinkLines=host=>host.log.filter(line=>line.startsWith('unlink '));
 const releaseCount=host=>host.log.filter(line=>line==='release').length;
 const PENDING_NAME=/^\.pending-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -1833,6 +1835,7 @@ test('F0 cleanup D3 orphan: an unbound regular file of 0 to 4096 bytes is unlink
     unboundScratch(host,orphanStats(size));
     const handle=await spawnReadinessHandle(host,{ready:false});
     const proof=await handle.stop();
+    await neverBound(handle,'size '+size);
     assert.deepEqual(f0Fields(proof),F0_DONE,'size '+size);
     const unlinks=unlinkLines(host);
     assert.equal(unlinks.length,1,'size '+size);
@@ -1859,6 +1862,7 @@ test('F0 cleanupCause NO_IDENTITY: an unbound entry that is not of the readiness
     unboundScratch(host,answer);
     const handle=await spawnReadinessHandle(host,{ready:false});
     const proof=await handle.stop();
+    await neverBound(handle,label);
     assert.deepEqual(f0Fields(proof),f0Failed('NO_IDENTITY'),label);
     assert.equal(unlinkLines(host).length,0,label);assert.equal(releaseCount(host),0,label);
   }
@@ -1870,6 +1874,7 @@ test('F0 cleanupCause UNLINK_FAILED (D3 orphan): the unlink of an unbound readin
   const handle=await spawnReadinessHandle(host,{ready:false,
     unlinkError:Object.assign(new Error('EACCES /private/scratch'),{code:'EACCES'})});
   const proof=await handle.stop();
+  await neverBound(handle);
   assert.deepEqual(f0Fields(proof),f0Failed('UNLINK_FAILED'));
   assert.equal(releaseCount(host),0);
 });
@@ -1883,6 +1888,7 @@ test('F0 cleanupCause RELEASE_FAILED (D3 absent and orphan): a release error oth
       unboundScratch(host,answer);
       const handle=await spawnReadinessHandle(host,{budget,ready:false});
       const proof=await handle.stop();
+      await neverBound(handle,label);
       assert.deepEqual(f0Fields(proof),f0Failed('RELEASE_FAILED'),label);
       assert.equal(unlinkLines(host).length,label==='orphan'?1:0,label);
     }
@@ -1895,13 +1901,21 @@ test('F0 cleanupCause RELEASE_LOCKED (D3 absent and orphan): a held .storage-loc
     try{
       const host=fakeHost(),budget=fakeBudget(host);
       const real=new StorageBudget({root:dir,diskQuotaBytes:1048576,tempQuotaBytes:1048576,freeFloorBytes:0});
-      budget.reserve=async()=>real.reserve({diskBytes:4096,tempBytes:4096,pendingName:'.pending-'+randomUUID(),
-        purpose:'quant-io-readiness-v1'});
+      // Make the release attempt visible in the host log so the order unlink then release can be pinned.
+      budget.reserve=async()=>{
+        const reservation=await real.reserve({diskBytes:4096,tempBytes:4096,pendingName:'.pending-'+randomUUID(),
+          purpose:'quant-io-readiness-v1'});
+        return {release:async(...args)=>{host.log.push('release-attempt');return reservation.release(...args);}};
+      };
       unboundScratch(host,answer);
       const handle=await spawnReadinessHandle(host,{budget,ready:false});
       await fs.mkdir(path.join(dir,'.storage-lock'));
       const proof=await handle.stop();
+      await neverBound(handle,label);
       assert.deepEqual(f0Fields(proof),f0Failed('RELEASE_LOCKED'),label);
+      assert.equal(host.log.filter(line=>line==='release-attempt').length,1,label);
+      if(label==='orphan')assert.ok(host.log.findIndex(line=>line.startsWith('unlink '))<host.log.indexOf('release-attempt'),'unlink before the release attempt');
+      else assert.equal(host.log.findIndex(line=>line.startsWith('unlink ')),-1,label);
       assert.ok(proof.cleanupMs>=5000&&f0Integer(proof.cleanupMs),label+': cleanup waited for the lock: '+proof.cleanupMs);
       assert.equal(unlinkLines(host).length,label==='orphan'?1:0,label);
       assert.equal(proof.unitStopped,true);assert.equal(proof.physicalStopped,true);
@@ -1915,6 +1929,7 @@ test('F0 cleanup D3: a unit that is not physically stopped runs no cleanup, abse
     unboundScratch(host,answer);
     const handle=await spawnReadinessHandle(host,{ready:false});
     const proof=await handle.stop();
+    await neverBound(handle,label);
     assert.deepEqual(f0Fields(proof),{physicalStopped:false,unitStopped:false,cleanup:'NOT_RUN',cleanupCause:'NONE',stage:'STOP'},label);
     assert.equal(proof.cleanupMs,0,label);assert.equal(unlinkLines(host).length,0,label);assert.equal(releaseCount(host),0,label);
   }
@@ -1932,6 +1947,7 @@ test('F0 cleanup D3: a real StorageBudget ledger holds one reservation after pre
       const handle=await spawnReadinessHandle(host,{budget,ready:false});
       assert.equal((await real.inspect()).reservations,1,label+' after prepare');
       const proof=await handle.stop();
+      await neverBound(handle,label);
       assert.deepEqual(f0Fields(proof),F0_DONE,label);
       assert.equal((await real.inspect()).reservations,0,label+' after stop');
     }finally{await fs.rm(dir,{recursive:true,force:true});}
@@ -2329,7 +2345,8 @@ test('F3c (D3): an unbound stop whose release finds a live holder latches that l
     assert.deepEqual({unitStopped:proof.unitStopped,physicalStopped:proof.physicalStopped,cleanup:proof.cleanup,
       cleanupCause:proof.cleanupCause,stage:proof.stage},
     {unitStopped:true,physicalStopped:true,cleanup:'FAILED',cleanupCause:'RELEASE_LOCKED',stage:'CLEANUP'},label);
-    assert.notEqual(proof.lockBreak,'ADOPTED',label);
+    await neverBound(handle,label);
+    assert.equal(proof.lockBreak,'NOT_ELIGIBLE_OWNER',label);
     assert.equal(unlinkLines(host).length,label==='orphan'?1:0,label);
     assert.equal(await lockExists(fx.lock),true,label);
     host.phase='live';
