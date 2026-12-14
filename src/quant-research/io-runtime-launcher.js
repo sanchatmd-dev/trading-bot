@@ -642,19 +642,35 @@ export function createIoRuntimeLauncher(options={}){
       // a stop() that races a readback never shows a readback stage. Diagnostic only.
       let terminalStage=null;
       const enter=name=>{terminalStage=name;};
-      /** Never throws. Resolves {ok,cause}; cause is a closed enum (QUANT_IO_CLEANUP_CAUSES), never a message or path. */
+      /** Never throws. Resolves {ok,cause}; cause is a closed enum (QUANT_IO_CLEANUP_CAUSES), never a message or path.
+       * Runs only after the physical stop is proven (its one caller is stopUnitOnce, under stopped===true), so no process of
+       * the unit is left to create, write or replace the readiness file; only the unit child is told to create it.
+       * Bound identity: the file must still be the bound one (SCRATCH_MISMATCH otherwise); unlink it, then release.
+       * No bound identity (PFR-R1 D3): an absent file (lstat ENOENT) was never created, so only the reservation is released.
+       * A present regular file (not a symlink) of at most 4096 bytes with a safe dev and inode is the child's own file,
+       * stopped between its O_EXCL create and the bind; unlink it, then release. Any other entry is kept with its
+       * reservation (NO_IDENTITY). This is the readiness rule of the supervisor cleanup (process-supervisor.js).
+       */
       const cleanupReadiness=async()=>{
         if(!readiness||cleanupDone)return CLEANUP_OK;
         let cause='LSTAT_FAILED';
         try{
-          let current;
-          try{current=await host.lstat(readiness.filename);}catch(error){if(error.code!=='ENOENT')throw error;}
-          cause='NO_IDENTITY';
-          if(!readinessIdentity)throw fail('QUANT_IO_READINESS_CLEANUP_FAILED');
-          cause='SCRATCH_MISMATCH';
-          inspectIoRuntimeScratch(current,readinessIdentity);
-          cause='UNLINK_FAILED';
-          await host.unlink(readiness.filename);
+          let current=null,absent=false;
+          try{current=await host.lstat(readiness.filename);}catch(error){if(error.code!=='ENOENT')throw error;absent=true;}
+          const identity=readinessIdentity;
+          if(identity){
+            cause='SCRATCH_MISMATCH';
+            inspectIoRuntimeScratch(current,identity);
+          }else if(!absent){
+            cause='NO_IDENTITY';
+            if(!current?.isFile?.()||current.isSymbolicLink?.()!==false||!Number.isSafeInteger(current.size)||
+              current.size<0||current.size>4096||!Number.isSafeInteger(current.dev)||
+              !Number.isSafeInteger(current.ino)||current.ino<=0)throw fail('QUANT_IO_READINESS_CLEANUP_FAILED');
+          }
+          if(identity||!absent){
+            cause='UNLINK_FAILED';
+            await host.unlink(readiness.filename);
+          }
           cause='RELEASE_FAILED';
           await readiness.reservation.release();
           cleanupDone=true;

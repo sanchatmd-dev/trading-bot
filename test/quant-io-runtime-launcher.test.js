@@ -1798,13 +1798,162 @@ test('F0 cleanupCause LSTAT_FAILED: an lstat error other than ENOENT; physicalSt
   assert.equal(host.log.some(line=>line.startsWith('unlink')),false);assert.equal(host.log.includes('release'),false);
 });
 
-test('F0 cleanupCause NO_IDENTITY: the scratch file was never identified, so nothing is removed',async()=>{
+test('F0 cleanup D3 absent: a readiness file that never existed is not unlinked; the reservation is released after the proven stop',async()=>{
   const host=fakeHost();
   host.scratchLstat=()=>{throw enoent('scratch');};
   const handle=await spawnReadinessHandle(host,{ready:false});
   const proof=await handle.stop();
-  assert.deepEqual(f0Fields(proof),{physicalStopped:true,unitStopped:true,cleanup:'FAILED',cleanupCause:'NO_IDENTITY',stage:'CLEANUP'});
-  assert.equal(host.log.some(line=>line.startsWith('unlink')),false);assert.equal(host.log.includes('release'),false);
+  assert.deepEqual(f0Fields(proof),{physicalStopped:true,unitStopped:true,cleanup:'DONE',cleanupCause:'NONE',stage:'CLEANUP'});
+  assert.equal(host.log.some(line=>line.startsWith('unlink')),false);
+  assert.equal(host.log.filter(line=>line==='release').length,1);
+  assert.ok(f0Integer(proof.stopMs)&&f0Integer(proof.cleanupMs));
+});
+
+// ---- PFR-R1 D3: cleanup of a readiness file that was never bound (the stop was proven before the bind) ----
+/** The readiness file stays unseen while the unit lives, so the ready loop never binds it. Once the unit is stopped, lstat
+ * answers `answer` (a value, or a function that may throw). The loop must not bind: the default fake binds at once.
+ */
+const unboundScratch=(host,answer)=>{
+  host.scratchLstat=file=>{
+    if(host.phase!=='stopped')throw enoent(file);
+    return typeof answer==='function'?answer():answer;
+  };
+};
+const orphanStats=(size=0)=>({isFile:()=>true,isSymbolicLink:()=>false,size,dev:9,ino:78});
+const absentScratch=()=>{throw enoent('scratch');};
+const unlinkLines=host=>host.log.filter(line=>line.startsWith('unlink '));
+const releaseCount=host=>host.log.filter(line=>line==='release').length;
+const PENDING_NAME=/^\.pending-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const F0_DONE={physicalStopped:true,unitStopped:true,cleanup:'DONE',cleanupCause:'NONE',stage:'CLEANUP'};
+const f0Failed=cleanupCause=>({physicalStopped:true,unitStopped:true,cleanup:'FAILED',cleanupCause,stage:'CLEANUP'});
+
+test('F0 cleanup D3 orphan: an unbound regular file of 0 to 4096 bytes is unlinked, then the reservation is released',async()=>{
+  for(const size of [0,1,4095,4096]){
+    const host=fakeHost();
+    unboundScratch(host,orphanStats(size));
+    const handle=await spawnReadinessHandle(host,{ready:false});
+    const proof=await handle.stop();
+    assert.deepEqual(f0Fields(proof),F0_DONE,'size '+size);
+    const unlinks=unlinkLines(host);
+    assert.equal(unlinks.length,1,'size '+size);
+    const file=unlinks[0].slice('unlink '.length);
+    assert.equal(path.dirname(file),storageRoot);assert.match(path.basename(file),PENDING_NAME);
+    assert.equal(releaseCount(host),1,'size '+size);
+    assert.ok(host.log.findIndex(line=>line.startsWith('unlink '))<host.log.indexOf('release'),'unlink before release, size '+size);
+    assert.ok(f0Integer(proof.stopMs)&&f0Integer(proof.cleanupMs));
+  }
+});
+
+test('F0 cleanupCause NO_IDENTITY: an unbound entry that is not of the readiness form is kept with its reservation',async()=>{
+  const wrong=[
+    ['size 4097',orphanStats(4097)],['size -1',orphanStats(-1)],['size 1.5',orphanStats(1.5)],['size undefined',{...orphanStats(),size:undefined}],
+    ['symlink',{isFile:()=>false,isSymbolicLink:()=>true,size:10,dev:9,ino:78}],
+    ['symlink that claims isFile',{isFile:()=>true,isSymbolicLink:()=>true,size:10,dev:9,ino:78}],
+    ['directory',{isFile:()=>false,isSymbolicLink:()=>false,size:4096,dev:9,ino:78}],
+    ['no isSymbolicLink method',{isFile:()=>true,size:0,dev:9,ino:78}],
+    ['dev NaN',{...orphanStats(),dev:NaN}],['dev string',{...orphanStats(),dev:'9'}],
+    ['ino 0',{...orphanStats(),ino:0}],['ino 2**53',{...orphanStats(),ino:2**53}],
+    ['lstat resolves undefined',undefined],['lstat resolves null',null]];
+  for(const [label,answer] of wrong){
+    const host=fakeHost();
+    unboundScratch(host,answer);
+    const handle=await spawnReadinessHandle(host,{ready:false});
+    const proof=await handle.stop();
+    assert.deepEqual(f0Fields(proof),f0Failed('NO_IDENTITY'),label);
+    assert.equal(unlinkLines(host).length,0,label);assert.equal(releaseCount(host),0,label);
+  }
+});
+
+test('F0 cleanupCause UNLINK_FAILED (D3 orphan): the unlink of an unbound readiness file fails and the reservation stays',async()=>{
+  const host=fakeHost();
+  unboundScratch(host,orphanStats(0));
+  const handle=await spawnReadinessHandle(host,{ready:false,
+    unlinkError:Object.assign(new Error('EACCES /private/scratch'),{code:'EACCES'})});
+  const proof=await handle.stop();
+  assert.deepEqual(f0Fields(proof),f0Failed('UNLINK_FAILED'));
+  assert.equal(releaseCount(host),0);
+});
+
+test('F0 cleanupCause RELEASE_FAILED (D3 absent and orphan): a release error other than STORAGE_LOCKED',async()=>{
+  for(const [label,answer] of [['absent',absentScratch],['orphan',orphanStats(0)]]){
+    // A coded error, an error without a code, and a message that only looks like the lock error: all RELEASE_FAILED.
+    for(const error of [Object.assign(new Error('EIO /private/ledger'),{code:'EIO'}),new Error('plain'),Error('STORAGE_LOCKED')]){
+      const host=fakeHost(),budget=fakeBudget(host);
+      budget.reserve=async()=>({release:async()=>{throw error;}});
+      unboundScratch(host,answer);
+      const handle=await spawnReadinessHandle(host,{budget,ready:false});
+      const proof=await handle.stop();
+      assert.deepEqual(f0Fields(proof),f0Failed('RELEASE_FAILED'),label);
+      assert.equal(unlinkLines(host).length,label==='orphan'?1:0,label);
+    }
+  }
+});
+
+test('F0 cleanupCause RELEASE_LOCKED (D3 absent and orphan): a held .storage-lock makes the real release fail with STORAGE_LOCKED',{timeout:120000},async()=>{
+  for(const [label,answer] of [['absent',absentScratch],['orphan',orphanStats(0)]]){
+    const dir=await fs.mkdtemp(path.join(os.tmpdir(),'d3-storage-lock-'));
+    try{
+      const host=fakeHost(),budget=fakeBudget(host);
+      const real=new StorageBudget({root:dir,diskQuotaBytes:1048576,tempQuotaBytes:1048576,freeFloorBytes:0});
+      budget.reserve=async()=>real.reserve({diskBytes:4096,tempBytes:4096,pendingName:'.pending-'+randomUUID(),
+        purpose:'quant-io-readiness-v1'});
+      unboundScratch(host,answer);
+      const handle=await spawnReadinessHandle(host,{budget,ready:false});
+      await fs.mkdir(path.join(dir,'.storage-lock'));
+      const proof=await handle.stop();
+      assert.deepEqual(f0Fields(proof),f0Failed('RELEASE_LOCKED'),label);
+      assert.ok(proof.cleanupMs>=5000&&f0Integer(proof.cleanupMs),label+': cleanup waited for the lock: '+proof.cleanupMs);
+      assert.equal(unlinkLines(host).length,label==='orphan'?1:0,label);
+      assert.equal(proof.unitStopped,true);assert.equal(proof.physicalStopped,true);
+    }finally{await fs.rm(dir,{recursive:true,force:true});}
+  }
+});
+
+test('F0 cleanup D3: a unit that is not physically stopped runs no cleanup, absent or orphan file',async()=>{
+  for(const [label,answer] of [['absent',absentScratch],['orphan',orphanStats(0)]]){
+    const host=fakeHost({stopResult:false});
+    unboundScratch(host,answer);
+    const handle=await spawnReadinessHandle(host,{ready:false});
+    const proof=await handle.stop();
+    assert.deepEqual(f0Fields(proof),{physicalStopped:false,unitStopped:false,cleanup:'NOT_RUN',cleanupCause:'NONE',stage:'STOP'},label);
+    assert.equal(proof.cleanupMs,0,label);assert.equal(unlinkLines(host).length,0,label);assert.equal(releaseCount(host),0,label);
+  }
+});
+
+test('F0 cleanup D3: a real StorageBudget ledger holds one reservation after prepare and none after the stop, absent or orphan file',{timeout:60000},async()=>{
+  for(const [label,answer] of [['absent',absentScratch],['orphan',orphanStats(0)]]){
+    const dir=await fs.mkdtemp(path.join(os.tmpdir(),'d3-ledger-'));
+    try{
+      const host=fakeHost(),budget=fakeBudget(host);
+      const real=new StorageBudget({root:dir,diskQuotaBytes:1048576,tempQuotaBytes:1048576,freeFloorBytes:0});
+      budget.reserve=async()=>real.reserve({diskBytes:4096,tempBytes:4096,pendingName:'.pending-'+randomUUID(),
+        purpose:'quant-io-readiness-v1'});
+      unboundScratch(host,answer);
+      const handle=await spawnReadinessHandle(host,{budget,ready:false});
+      assert.equal((await real.inspect()).reservations,1,label+' after prepare');
+      const proof=await handle.stop();
+      assert.deepEqual(f0Fields(proof),F0_DONE,label);
+      assert.equal((await real.inspect()).reservations,0,label+' after stop');
+    }finally{await fs.rm(dir,{recursive:true,force:true});}
+  }
+});
+
+test('F0 cleanupCause SCRATCH_MISMATCH (D3 pin): a bound identity whose file is gone after the bind is not treated as never created',async()=>{
+  const host=fakeHost();
+  const handle=await spawnReadinessHandle(host);
+  host.scratchLstat=()=>{throw enoent('scratch');};
+  const proof=await handle.stop();
+  assert.deepEqual(f0Fields(proof),f0Failed('SCRATCH_MISMATCH'));
+  assert.equal(unlinkLines(host).length,0);assert.equal(releaseCount(host),0);
+});
+
+test('F0 cleanupCause SCRATCH_MISMATCH (D3 pin): a bound identity never falls through to the orphan rule',async()=>{
+  const host=fakeHost();
+  const handle=await spawnReadinessHandle(host);
+  host.scratchLstat=()=>orphanStats(0);
+  const proof=await handle.stop();
+  assert.deepEqual(f0Fields(proof),f0Failed('SCRATCH_MISMATCH'));
+  assert.equal(unlinkLines(host).length,0);assert.equal(releaseCount(host),0);
 });
 
 test('F0 cleanupCause SCRATCH_MISMATCH: the scratch file was replaced after it was identified',async()=>{
@@ -2164,6 +2313,35 @@ test('F3c (audit gap 4): an ADOPTED break never latches, even when a new live ho
   assert.equal(await fx.launcher.assertDrainHost(),undefined,'still nothing latched');
   assert.equal(later.length,2);
   assert.equal((await fs.readFile(path.join(fx.lock,'owner.json'),'utf8')).includes(LOCK_OTHER_TOKEN),true,'the new holder keeps its lock');
+});
+
+test('F3c (D3): an unbound stop whose release finds a live holder latches that lock instance, absent file or orphan file',{timeout:60000},async t=>{
+  for(const [label,answer] of [['absent',absentScratch],['orphan',orphanStats(0)]]){
+    const host=fakeHost(),fx=await lockFixture(t,host);
+    // The scratch answers go through the same seam as in spawnReadinessHandle; the ready loop must never bind.
+    const lstat=host.seams.lstat;
+    host.seams.lstat=async file=>scratchPath(file)&&host.scratchLstat?host.scratchLstat(file):lstat(file);
+    unboundScratch(host,answer);
+    const handle=(await fx.launcher.prepare({unitName})).spawnPrepared();
+    await plantLock(fx.lock,{owner:lockOwnerV2()});
+    fx.world.alive.add(CHILD_PID);
+    const proof=await handle.stop();
+    assert.deepEqual({unitStopped:proof.unitStopped,physicalStopped:proof.physicalStopped,cleanup:proof.cleanup,
+      cleanupCause:proof.cleanupCause,stage:proof.stage},
+    {unitStopped:true,physicalStopped:true,cleanup:'FAILED',cleanupCause:'RELEASE_LOCKED',stage:'CLEANUP'},label);
+    assert.notEqual(proof.lockBreak,'ADOPTED',label);
+    assert.equal(unlinkLines(host).length,label==='orphan'?1:0,label);
+    assert.equal(await lockExists(fx.lock),true,label);
+    host.phase='live';
+    // F3c: the next pre-reserve gate refuses that lock instance, and prepare() is the backstop.
+    await assert.rejects(fx.launcher.assertDrainHost(),error=>{
+      assert.equal(error.code,'QUANT_IO_LAUNCH_CONFIGURATION_REQUIRED');
+      assert.deepEqual(error.ioDiagnostic,{phase:'PRE_RESERVE',cause:'STORAGE_LOCK_SUSPECT'});return true;
+    },label);
+    await assert.rejects(fx.launcher.prepare({unitName}),error=>{
+      assert.deepEqual(error.ioDiagnostic,{phase:'PREPARE',cause:'STORAGE_LOCK_SUSPECT'});return true;
+    },label);
+  }
 });
 
 test('F3a: the proof key set has lockBreak, and a launcher without a storage budget reports NOT_RUN and reads nothing',async()=>{
