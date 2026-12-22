@@ -1,0 +1,173 @@
+// Pure rules of the soak: what stays behind, which case it is, and the verdict.
+// Every function takes plain values and returns plain values.
+
+export const percentile=(values,point)=>{
+  if(!values?.length)return null;
+  const sorted=[...values].sort((a,b)=>a-b);
+  return sorted[Math.min(sorted.length-1,Math.max(0,Math.ceil(point/100*sorted.length)-1))];
+};
+
+/** 95 % upper bound of a rate after n tries with no hit. */
+export const upperBoundZero=n=>n>0?1-Math.pow(0.05,1/n):null;
+
+const UUID='[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
+const PENDING_UUID=new RegExp(`^\\.pending-${UUID}$`);
+// Names of the storage root and of its reservation folder (storage-budget.js of the tested release).
+const LOCK_CRASH=/^\.storage-lock\.(?:new|old)-[0-9a-f-]{36}$/;
+const RECORD=/^[a-f0-9-]+\.json$/;
+const RECORD_TMP=/^[a-f0-9-]+\.json\.tmp$/;
+const KNOWN_DATA=/^(?:[a-f0-9]{64}|atr14-[a-f0-9]{64}\.json|atr14-v2-[a-f0-9]{64})$/;
+export const READINESS_PURPOSE='quant-io-readiness-v1';
+
+const sizeClass=size=>size===0?'0':size===4096?'4096':size<4096?'small':'other';
+
+/**
+ * Sorts the entries of a storage root. `root` is [{name,type:'file'|'dir'|'other',size}] and `ledger` is
+ * [{name,record}] for the reservation folder, where record is null when the file could not be read as JSON.
+ */
+export function storeSummary({root,ledger}){
+  const summary={readinessRecords:[],datasetRecords:[],readinessFiles:[],readinessFileSizes:[],datasetPending:[],
+    lock:false,classes:[]};
+  const odd=name=>{if(!summary.classes.includes(name))summary.classes.push(name);};
+  const named=new Set();
+  for(const {name,record} of ledger){
+    if(RECORD_TMP.test(name)){odd('TMP');continue;}
+    if(!RECORD.test(name)||!record||typeof record!=='object'){odd('UNKNOWN');continue;}
+    if(record.purpose===READINESS_PURPOSE)summary.readinessRecords.push(name);
+    else{summary.datasetRecords.push(name);named.add(record.pendingName);}
+  }
+  for(const {name,type,size} of root){
+    if(name==='.database-owner.json'||name==='.storage-reservations')continue;
+    if(name==='.storage-lock'){summary.lock=true;continue;}
+    if(LOCK_CRASH.test(name)){odd('CRASHNAME');continue;}
+    if(name.endsWith('.json.tmp')){odd('TMP');continue;}
+    if(name.startsWith('.pending-')){
+      if(type==='file'&&PENDING_UUID.test(name)){
+        summary.readinessFiles.push(name);summary.readinessFileSizes.push(sizeClass(size));
+      }else if(named.has(name))summary.datasetPending.push(name);
+      else odd(type==='dir'&&PENDING_UUID.test(name)?'ORPHAN_FOLDER':'PENDING_OTHER');
+      continue;
+    }
+    if(!KNOWN_DATA.test(name))odd('UNKNOWN');
+  }
+  return summary;
+}
+
+/** The dataset records and pending items that are in `after` but were not in `before`. */
+export function newDatasetItems(before,after){
+  const old=new Set([...before.datasetRecords,...before.datasetPending]);
+  return {records:after.datasetRecords.filter(name=>!old.has(name)).length,
+    pending:after.datasetPending.filter(name=>!old.has(name)).length};
+}
+
+/** What stays behind after the worker is inactive. An empty list means clean. */
+export function leakItems({store,units=0,jobStatus,launches=[],operations=[],released=false,
+  newDataset={records:0,pending:0}}){
+  const items=[];
+  if(store.readinessRecords.length)items.push('readrec');
+  if(store.readinessFiles.length)items.push('readfile');
+  if(store.lock)items.push('lock');
+  if(units>0)items.push('unit');
+  if(launches.some(state=>state!=='STOP_PROVEN'))items.push('openlaunch');
+  if(operations.some(status=>status!=='SETTLED'&&status!=='CRASHED'))items.push('openop');
+  if(['QUEUED','RUNNING','STOPPING'].includes(jobStatus))items.push('openjob');
+  for(const name of store.classes)items.push('store_'+name);
+  // A dataset item of a job whose payload was never released cannot come from its calculation.
+  if(!released&&(newDataset.records>0||newDataset.pending>0))items.push('dsearly');
+  return items;
+}
+
+const STOP_WINDOW_MS=3000;
+
+/** Which side of the 3,000 ms stop window a start that was not registered fell on. */
+function unregistered({stop,signalAt,spawnAt,clientGoneAt,clientSeenAt,unitSeen}){
+  if(Number.isFinite(stop.stopMs)&&stop.stopMs<STOP_WINDOW_MS)return 'F1';
+  if(!Number.isFinite(spawnAt))return 'F1F2';
+  const limit=Math.max(signalAt??spawnAt,spawnAt)+STOP_WINDOW_MS;
+  if(Number.isFinite(clientGoneAt)&&clientGoneAt<limit)return 'F1';
+  if(Number.isFinite(clientGoneAt)||(Number.isFinite(clientSeenAt)&&clientSeenAt>=limit))return unitSeen?'F2S':'F2N';
+  return 'F1F2';
+}
+
+/** The case of a leak, from the terminal log line of the job and from what was seen outside. */
+export function caseLabel(evidence){
+  const {terminal,unitResult}=evidence;
+  if(!terminal)return unitResult&&unitResult!=='success'?'CRASH':'NO_LINE';
+  const stop=terminal.stop;
+  if(!stop)return 'NO_DIAG';
+  if(stop.launcherClosed===false)return 'F4';
+  if(stop.startRegistered===false)return unregistered({...evidence,stop});
+  if(stop.pendingStartsExcluded===false)return 'F5';
+  if(stop.physicalStopped===false)return 'F3';
+  if(stop.cleanupCause==='RELEASE_LOCKED')return 'LOCK';
+  if(stop.cleanup==='FAILED')return 'UNLINK_'+(stop.cleanupCause??'UNKNOWN');
+  if(terminal.startAbort?.startsWith('CAS_'))return 'NO_START';
+  return 'OTHER';
+}
+
+/** The label of one stop: empty when nothing stayed behind. */
+export function leakLabel(items,evidence){
+  if(!items.length)return '';
+  if(items.every(item=>item==='dsearly'||item.startsWith('store_'))){
+    const odd=items.find(item=>item.startsWith('store_'));
+    return odd?'STORE_OTHER_'+odd.slice('store_'.length):'DATASET_EARLY';
+  }
+  return caseLabel(evidence);
+}
+
+/** The stop came before anything was reserved: no launch, no terminal data, and the job is cancelled. */
+export const isNoRun=({terminal,launches,jobStatus})=>terminal?.proof==='UNCONFIRMED'&&!terminal.terminalStage&&
+  !terminal.stop&&launches.length===0&&jobStatus==='CANCELLED';
+
+/** The job ended by its own stop before the signal had an effect. */
+export const isEarlyStop=({jobStatus,diagnostic,leakItems:items})=>jobStatus==='CANCELLED'&&!!diagnostic&&!items.length;
+
+/** How much of the 3,000 ms window was left, at most: the product needs one full `systemctl show` answer. */
+export const margin=({registeredAt,signalAt,spawnAt,showMs})=>
+  [registeredAt,signalAt,spawnAt,showMs].every(Number.isFinite)?
+    STOP_WINDOW_MS-(registeredAt-Math.max(signalAt,spawnAt))-showMs-25:null;
+
+export const MINIMUM={term:100,cancel:8};
+export const MARGIN_FLOOR_MS=1000;
+
+export function kindVerdict({done=true,leaks,n,min,broken,deviations,lowMargin,early}){
+  if(leaks>0)return 'LEAK';
+  if(deviations>0)return 'DEVIATION';
+  if(broken>0)return 'BROKEN';
+  if(!done)return 'NOT_DONE';
+  if(n<min)return 'SMALL_N';
+  if(lowMargin)return 'PASS_LOW_MARGIN';
+  return early>0?'PASS_WITH_EARLY_STOP':'PASS';
+}
+
+export const passed=verdict=>verdict==='PASS'||verdict==='PASS_WITH_EARLY_STOP';
+
+const bad=record=>!!record&&(record.leakItems.length>0||!!record.deviation||!!record.broken);
+export const isBad=bad;
+
+/** The verdict of the one strict cycle of set smoke. */
+export function smokeVerdict({done=true,j1,j2,restart}){
+  const records=[j1,j2,restart].filter(Boolean);
+  const stepOf=key=>records.find(record=>record[key])?.[key]??null;
+  if(records.some(record=>record.leakItems.length))return {verdict:'LEAK',step:stepOf('deviation')};
+  if(stepOf('deviation'))return {verdict:'DEVIATION',step:stepOf('deviation')};
+  if(stepOf('broken'))return {verdict:'BROKEN',step:stepOf('broken')};
+  if([j1,j2].some(record=>record&&(record.late||record.offsetMs>500)))return {verdict:'LATE',step:'claim'};
+  if(!done||!j1||!j2||!restart)return {verdict:'NOT_DONE',step:null};
+  if(j2.early||!j2.spawned)return {verdict:'EARLY_STOP',step:'signal'};
+  return {verdict:'PASS',step:null};
+}
+
+/** A cycle that would also pass the stricter readback: see the README. */
+export function asDay({j2,cycleBad}){
+  return !cycleBad&&!!j2&&!j2.late&&j2.jobStatus==='CANCELLED'&&!j2.diagnostic&&!j2.hasResult&&j2.attempts===1&&
+    j2.unit==='clean'&&j2.newRecords<=2;
+}
+
+/** The two positive controls must each leave a leak of their own case. */
+export function controlVerdict({a,b}){
+  const seenA=!!a&&a.leakItems.length>0&&(a.label==='F2S'||a.label==='F2N')&&a.readinessRecords===1&&
+    a.jobStatus==='STOPPING'&&a.launches.includes('SPAWNED');
+  const seenB=!!b&&b.leakItems.length>0&&b.label==='F1';
+  return seenA&&seenB?'CONTROL_OK':'CONTROL_BLIND';
+}

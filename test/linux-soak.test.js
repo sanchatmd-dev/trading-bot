@@ -1,0 +1,341 @@
+// Unit tests of the Linux soak: the pure rules, the public lines and the workflow. No database and no systemd.
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {asDay,caseLabel,controlVerdict,isEarlyStop,isNoRun,kindVerdict,leakItems,leakLabel,margin,percentile,
+  smokeVerdict,storeSummary,upperBoundZero} from '../tools/linux-soak/classify.mjs';
+import {assertRunner,deviceNumber,diskOf,environmentText,parseShow,unitText} from '../tools/linux-soak/host.mjs';
+import {caseGroup,cleanFault,linePattern,PARTS,render,SETS,WORDS} from '../tools/linux-soak/lines.mjs';
+import {createSampler,parsePids,parseTerminal,parseUnitList,readyLines} from '../tools/linux-soak/observe.mjs';
+import {blankState,conclude,parseArgs,tally} from '../tools/linux-soak/soak.mjs';
+
+const read=name=>readFileSync(new URL('../'+name,import.meta.url),'utf8').replace(/\r\n/g,'\n');
+const FILES=['.github/workflows/linux-soak.yml','tools/linux-soak/lines.mjs','tools/linux-soak/classify.mjs',
+  'tools/linux-soak/host.mjs','tools/linux-soak/world.mjs','tools/linux-soak/worker-preload.mjs',
+  'tools/linux-soak/observe.mjs','tools/linux-soak/cycle.mjs','tools/linux-soak/soak.mjs',
+  'tools/linux-soak/README.md','test/linux-soak.test.js'];
+const UUID='12345678-1234-4234-8234-123456789abc';
+const UNIT='robot-quant-'+'a'.repeat(64)+'.service';
+
+const stop=extra=>({launcherClosed:true,startRegistered:true,pendingStartsExcluded:true,physicalStopped:true,
+  cleanup:'DONE',cleanupCause:'NONE',...extra});
+const unregistered=extra=>({terminal:{stop:stop({startRegistered:false,stopMs:3010})},signalAt:1000,spawnAt:1000,
+  clientGoneAt:null,clientSeenAt:null,unitSeen:false,...extra});
+
+test('linux soak: every case label has its row',()=>{
+  const rows=[
+    ['CRASH',{terminal:null,unitResult:'exit-code'}],
+    ['NO_LINE',{terminal:null,unitResult:'success'}],
+    ['NO_DIAG',{terminal:{proof:'UNCONFIRMED',stop:null}}],
+    ['F4',{terminal:{stop:stop({launcherClosed:false})}}],
+    ['F4',{terminal:{stop:stop({launcherClosed:false,pendingStartsExcluded:false})}}],
+    ['F1',unregistered({terminal:{stop:stop({startRegistered:false,stopMs:2990})}})],
+    ['F1',unregistered({clientGoneAt:3900,clientSeenAt:3890})],
+    ['F2N',unregistered({clientGoneAt:4040,clientSeenAt:4030})],
+    ['F2S',unregistered({clientGoneAt:4040,clientSeenAt:4030,unitSeen:true})],
+    ['F2N',unregistered({clientSeenAt:4200})],
+    ['F1F2',unregistered({spawnAt:null})],
+    ['F1F2',unregistered({clientSeenAt:2000})],
+    ['F5',{terminal:{stop:stop({pendingStartsExcluded:false})}}],
+    ['F3',{terminal:{stop:stop({physicalStopped:false})}}],
+    ['LOCK',{terminal:{stop:stop({cleanup:'FAILED',cleanupCause:'RELEASE_LOCKED'})}}],
+    ['UNLINK_UNLINK_FAILED',{terminal:{stop:stop({cleanup:'FAILED',cleanupCause:'UNLINK_FAILED'})}}],
+    ['NO_START',{terminal:{startAbort:'CAS_FAILED',stop:stop()}}],
+    ['OTHER',{terminal:{stop:stop()}}],
+  ];
+  for(const [wanted,evidence] of rows){
+    assert.equal(caseLabel(evidence),wanted);
+    assert.ok(WORDS.label.includes(wanted),wanted);
+    assert.equal(leakLabel(['openjob'],evidence),wanted);
+  }
+  assert.equal(leakLabel([],{terminal:null}),'');
+  assert.equal(leakLabel(['dsearly'],{terminal:{stop:stop()}}),'DATASET_EARLY');
+  assert.equal(leakLabel(['store_TMP','dsearly'],{terminal:{stop:stop()}}),'STORE_OTHER_TMP');
+  assert.equal(caseGroup('STORE_OTHER_TMP'),'STORE_OTHER');
+  assert.equal(caseGroup('UNLINK_UNLINK_FAILED'),'UNLINK');
+  assert.equal(caseGroup('F1F2'),'F1F2');
+  assert.equal(caseGroup('F2S'),'F2S');
+});
+
+const summary=(root=[],ledger=[])=>storeSummary({root,ledger});
+const record=(extra,name=UUID+'.json')=>({name,record:{pendingName:'.pending-'+UUID,...extra}});
+
+test('linux soak: every store class has its row',()=>{
+  const known=[{name:'.database-owner.json',type:'file',size:1},{name:'.storage-reservations',type:'dir'},
+    {name:'a'.repeat(64),type:'dir'},{name:'atr14-'+'b'.repeat(64)+'.json',type:'file',size:1},
+    {name:'atr14-v2-'+'c'.repeat(64),type:'dir'}];
+  assert.deepEqual(leakItems({store:summary(known),jobStatus:'CANCELLED'}),[]);
+  const readiness=summary([{name:'.pending-'+UUID,type:'file',size:4096}],
+    [record({purpose:'quant-io-readiness-v1'})]);
+  assert.deepEqual(leakItems({store:readiness,jobStatus:'CANCELLED'}),['readrec','readfile']);
+  assert.deepEqual(readiness.readinessFileSizes,['4096']);
+  const rows=[
+    ['lock',summary([{name:'.storage-lock',type:'dir'}])],
+    ['store_CRASHNAME',summary([{name:'.storage-lock.new-'+UUID,type:'dir'}])],
+    ['store_TMP',summary([],[{name:UUID+'.json.tmp',record:null}])],
+    ['store_PENDING_OTHER',summary([{name:'.pending-atr14-'+UUID+'.json',type:'file',size:9}])],
+    ['store_ORPHAN_FOLDER',summary([{name:'.pending-'+UUID,type:'dir'}])],
+    ['store_UNKNOWN',summary([{name:'stray.txt',type:'file',size:1}])],
+  ];
+  for(const [item,store] of rows){
+    assert.deepEqual(leakItems({store,jobStatus:'CANCELLED',released:true}),[item]);
+    assert.ok(WORDS.leak.includes(item),item);
+  }
+});
+
+test('linux soak: what counts as left behind',()=>{
+  const store=summary();
+  assert.deepEqual(leakItems({store,jobStatus:'STOPPING',launches:['SPAWNED'],operations:['RESERVED'],units:1}),
+    ['unit','openlaunch','openop','openjob']);
+  assert.deepEqual(leakItems({store,jobStatus:'CANCELLED',launches:['STOP_PROVEN'],operations:['SETTLED','CRASHED']}),[]);
+  const leftover=summary([{name:'.pending-'+UUID,type:'dir'}],[record({})]);
+  const newDataset={records:1,pending:1};
+  assert.deepEqual(leakItems({store:leftover,jobStatus:'CANCELLED',released:true,newDataset}),[]);
+  assert.deepEqual(leakItems({store:leftover,jobStatus:'CANCELLED',released:false,newDataset}),['dsearly']);
+});
+
+test('linux soak: early stop, no run and margin',()=>{
+  assert.equal(isEarlyStop({jobStatus:'CANCELLED',diagnostic:'RESEARCH_INTERRUPTED',leakItems:[]}),true);
+  assert.equal(isEarlyStop({jobStatus:'CANCELLED',diagnostic:'RESEARCH_INTERRUPTED',leakItems:['lock']}),false);
+  assert.equal(isEarlyStop({jobStatus:'CANCELLED',diagnostic:null,leakItems:[]}),false);
+  const terminal={proof:'UNCONFIRMED',stop:null};
+  assert.equal(isNoRun({terminal,launches:[],jobStatus:'CANCELLED'}),true);
+  assert.equal(isNoRun({terminal,launches:['SPAWNED'],jobStatus:'CANCELLED'}),false);
+  assert.equal(margin({registeredAt:1400,signalAt:1000,spawnAt:1100,showMs:20}),2655);
+  assert.equal(margin({registeredAt:null,signalAt:1000,spawnAt:1100,showMs:20}),null);
+  assert.equal(percentile([5,1,3,2,4],50),3);
+  assert.equal(percentile([],50),null);
+  assert.equal((upperBoundZero(150)*100).toFixed(2),'1.98');
+  assert.equal(upperBoundZero(0),null);
+});
+
+test('linux soak: every verdict has its row',()=>{
+  const base={leaks:0,n:100,min:100,broken:0,deviations:0,lowMargin:false,early:0};
+  const rows=[['PASS',{}],['LEAK',{leaks:1,deviations:1}],['DEVIATION',{deviations:1,broken:1}],['BROKEN',{broken:1}],
+    ['NOT_DONE',{done:false}],['SMALL_N',{n:99}],['PASS_LOW_MARGIN',{lowMargin:true}],['PASS_WITH_EARLY_STOP',{early:1}]];
+  for(const [wanted,change] of rows)assert.equal(kindVerdict({...base,...change}),wanted);
+
+  const seen=extra=>({leakItems:[],deviation:null,broken:null,late:false,offsetMs:50,spawned:true,early:false,...extra});
+  const good={j1:seen(),j2:seen(),restart:{leakItems:[],deviation:null,broken:null}};
+  assert.equal(smokeVerdict(good).verdict,'PASS');
+  assert.equal(smokeVerdict({...good,j2:seen({offsetMs:501})}).verdict,'LATE');
+  assert.equal(smokeVerdict({...good,j1:seen({late:true,offsetMs:null})}).verdict,'LATE');
+  assert.equal(smokeVerdict({...good,j2:seen({early:true})}).verdict,'EARLY_STOP');
+  assert.equal(smokeVerdict({...good,j2:seen({spawned:false})}).verdict,'EARLY_STOP');
+  assert.deepEqual(smokeVerdict({j1:seen({broken:'claim'})}),{verdict:'BROKEN',step:'claim'});
+  assert.deepEqual(smokeVerdict({j1:seen({deviation:'end'})}),{verdict:'DEVIATION',step:'end'});
+  // A failed 75 s wait that leaves the job STOPPING is a leak, not a broken cycle.
+  assert.equal(smokeVerdict({j1:seen({deviation:'end',leakItems:['openjob']})}).verdict,'LEAK');
+  assert.equal(smokeVerdict({...good,done:false}).verdict,'NOT_DONE');
+
+  const a={leakItems:['readrec','openjob'],label:'F2N',readinessRecords:1,jobStatus:'STOPPING',launches:['SPAWNED']};
+  const b={leakItems:['openjob'],label:'F1'};
+  assert.equal(controlVerdict({a,b}),'CONTROL_OK');
+  assert.equal(controlVerdict({a:{...a,leakItems:[]},b}),'CONTROL_BLIND');
+  assert.equal(controlVerdict({a,b:{...b,label:'OTHER'}}),'CONTROL_BLIND');
+  assert.equal(controlVerdict({a:null,b}),'CONTROL_BLIND');
+
+  const j2={jobStatus:'CANCELLED',diagnostic:null,hasResult:false,attempts:1,unit:'clean',newRecords:2};
+  assert.equal(asDay({j2,cycleBad:false}),true);
+  assert.equal(asDay({j2:{...j2,newRecords:3},cycleBad:false}),false);
+  assert.equal(asDay({j2:{...j2,diagnostic:'RESEARCH_INTERRUPTED'},cycleBad:false}),false);
+  assert.equal(asDay({j2,cycleBad:true}),false);
+});
+
+const stopRecord=extra=>({kind:'term',broken:null,deviation:null,leakItems:[],label:'',offsetMs:40,
+  launchAtSignal:'SPAWNED',spawned:true,late:false,miss:false,early:false,noRun:false,regMs:30,marginMs:2900,
+  terminal:{proof:'UNKNOWN_FINAL_CHARGED',terminalStage:'CLEANUP',stop:{stopMs:200}},unit:'clean',newRecords:0,
+  released:true,jobStatus:'CANCELLED',diagnostic:null,hasResult:false,attempts:1,recordFrom:null,...extra});
+
+function plainRun(terms,cancels){
+  const state=blankState();
+  for(let index=0;index<terms;index++)tally(state,{type:'short',j1:null,j2:stopRecord(),restart:null});
+  for(let index=0;index<cancels;index++)tally(state,{type:'full',j1:stopRecord({kind:'cancel'}),j2:null,restart:null});
+  return state;
+}
+
+test('linux soak: counting and verdict of the plain set',()=>{
+  const state=plainRun(100,8);
+  assert.equal(conclude('plain',state,{done:true}),true);
+  assert.equal(state.verdict.term.n,100);
+  assert.equal(state.verdict.cancel.n,8);
+  assert.equal(state.asday,100);
+  const lines=Object.fromEntries(render('plain',state).map(line=>[line.slice(0,line.indexOf('=')),line]));
+  assert.match(lines.LS_RATE,/term_0of100,term_ub_2\.95pct,cancel_0of8/);
+  assert.equal(lines.LS_VERDICT,
+    'LS_VERDICT=term_PASS_n_100,cancel_PASS_n_8,asday_100of108,early_0,nospawn_0');
+
+  const small=plainRun(99,8);
+  assert.equal(conclude('plain',small,{done:true}),false);
+  assert.equal(small.verdict.term.verdict,'SMALL_N');
+
+  const unspawned=plainRun(100,8);
+  tally(unspawned,{type:'short',j1:null,j2:stopRecord({spawned:false,early:true,diagnostic:'RESEARCH_INTERRUPTED'}),
+    restart:null});
+  assert.equal(conclude('plain',unspawned,{done:true}),true);
+  assert.equal(unspawned.verdict.term.n,100);
+  assert.equal(unspawned.verdict.term.verdict,'PASS_WITH_EARLY_STOP');
+
+  const leaking=plainRun(100,8);
+  tally(leaking,{type:'full',j1:null,j2:stopRecord({deviation:'result'}),
+    restart:{leakItems:['readrec'],deviation:null,broken:null}});
+  assert.equal(conclude('plain',leaking,{done:true}),false);
+  assert.equal(leaking.verdict.term.verdict,'LEAK');
+  assert.equal(leaking.rate.term.leaks,1);
+  assert.match(render('plain',leaking).find(line=>line.startsWith('LS_FIRST=')),/case_OTHER,leak_readrec/);
+
+  const failed=plainRun(100,8);
+  assert.equal(conclude('plain',failed,{done:false,failedPart:'storage'}),false);
+  assert.equal(failed.verdict.cancel.verdict,'BROKEN');
+});
+
+const HOSTILE='/home/someone/secret text\n%0A::error::'+'q'.repeat(3000);
+
+function hostileState(){
+  const record={kind:HOSTILE,jobStatus:HOSTILE,diagnostic:HOSTILE,spawned:HOSTILE,offsetMs:HOSTILE,leakItems:[HOSTILE],
+    label:HOSTILE,readinessRecords:HOSTILE,launches:[HOSTILE],operations:[HOSTILE],unit:HOSTILE,broken:HOSTILE,
+    deviation:HOSTILE,launchAtSignal:HOSTILE,late:HOSTILE,answer:HOSTILE,attempts:HOSTILE,hasResult:HOSTILE,
+    regMs:HOSTILE,goneMs:HOSTILE,marginMs:HOSTILE,unitsLater:HOSTILE,unitResult:HOSTILE,recordFrom:HOSTILE,
+    readinessFileSizes:[HOSTILE],
+    terminal:{proof:HOSTILE,reason:HOSTILE,runError:HOSTILE,terminalReason:HOSTILE,terminalStage:HOSTILE,
+      startAbort:HOSTILE,childCode:HOSTILE,exitStatus:HOSTILE,exitSignal:HOSTILE,
+      stop:{launcherClosed:HOSTILE,startRegistered:HOSTILE,pendingStartsExcluded:HOSTILE,physicalStopped:HOSTILE,
+        cleanup:HOSTILE,cleanupCause:HOSTILE,lockBreak:HOSTILE,stopMs:HOSTILE,cleanupMs:HOSTILE}}};
+  const numbers=new Proxy({},{get:()=>HOSTILE});
+  return {env:{systemd:HOSTILE,kernel:HOSTILE,node:HOSTILE,cpus:HOSTILE,memoryGb:HOSTILE,ext4:HOSTILE,expire:HOSTILE,
+    writeback:HOSTILE,io:HOSTILE},setup:Object.fromEntries(PARTS.map(part=>[part,HOSTILE])),
+    stage:{word:HOSTILE,cycle:HOSTILE},fault:{step:HOSTILE,name:HOSTILE,code:HOSTILE,message:HOSTILE,log:[HOSTILE]},
+    j1:record,j2:record,tries:HOSTILE,ca:record,cb:record,
+    restart:{ready:HOSTILE,quiet:HOSTILE,jobStatus:HOSTILE,attempts:HOSTILE,newLaunches:HOSTILE,active:HOSTILE,
+      unit:HOSTILE},stores:{a:[HOSTILE],b:[HOSTILE],c:[HOSTILE]},smoke:{verdict:HOSTILE,step:HOSTILE},
+    control:{verdict:HOSTILE,a:HOSTILE,b:HOSTILE},counts:numbers,leaks:numbers,cases:numbers,
+    rate:{term:{leaks:HOSTILE,n:HOSTILE},cancel:{leaks:HOSTILE,n:HOSTILE},early:HOSTILE,nospawn:HOSTILE},
+    proof:{proofs:numbers,stages:numbers},offsets:{term:[HOSTILE],cancel:[HOSTILE]},
+    reg:{bench:[HOSTILE],show:[HOSTILE],cycles:[HOSTILE],margins:[HOSTILE]},stopMs:[HOSTILE],
+    first:{cycle:HOSTILE,record},
+    verdict:{term:{verdict:HOSTILE,n:HOSTILE},cancel:{verdict:HOSTILE,n:HOSTILE},asday:HOSTILE,cycles:HOSTILE,
+      early:HOSTILE,nospawn:HOSTILE}};
+}
+
+test('linux soak: hostile values never reach a public line',()=>{
+  for(const [set,keys] of Object.entries(SETS)){
+    for(const state of [hostileState(),{},blankState()]){
+      const lines=render(set,state);
+      assert.equal(lines.length,keys.length);
+      keys.forEach(([key,cap],index)=>{
+        assert.match(lines[index],linePattern(key,cap));
+        if(key!=='LS_FAULT')assert.doesNotMatch(lines[index],/secret|someone|qqqqq|\/|%/);
+        else assert.doesNotMatch(lines[index],/[\s%]/);
+      });
+    }
+  }
+  assert.equal(cleanFault('a b\n%/c::d'),'a_b_/c::d');
+  assert.equal(cleanFault(''),'none');
+});
+
+test('linux soak: a line that is too long loses its last items',()=>{
+  const state=blankState();
+  state.first={cycle:1,record:stopRecord({leakItems:[...WORDS.leak],label:'OTHER',
+    launches:Array(30).fill('STOP_PROVEN'),operations:Array(30).fill('CRASHED_UNCONFIRMED')})};
+  const line=render('plain',state).find(item=>item.startsWith('LS_FIRST='));
+  assert.ok(line.startsWith('LS_FIRST=cycle_1,kind_term,case_OTHER'));
+  assert.ok(line.length<=700+'LS_FIRST='.length);
+});
+
+test('linux soak: the workflow publishes exactly the lines of each set',()=>{
+  const text=read('.github/workflows/linux-soak.yml');
+  assert.doesNotMatch(text,/\t/);
+  const steps=text.split('\n      - ').filter(step=>step.includes('set -- LS_'));
+  const published={};
+  for(const step of steps){
+    const set=/PUBLISH_SET: (\w+)/.exec(step)[1];
+    assert.ok(step.includes(`\n        if: always() && matrix.set == '${set}'\n`),set);
+    const keys=/\n\s+set -- (LS_[^\n]+)\n/.exec(step)[1].split(' ');
+    assert.deepEqual(keys,SETS[set].map(([key,cap])=>`${key}:${cap}`));
+    const from=Number(/PUBLISH_FROM: '(\d+)'/.exec(step)[1]),to=Number(/PUBLISH_TO: '(\d+)'/.exec(step)[1]);
+    assert.ok(to-from+1<=10,'at most 10 notices per step');
+    (published[set]??=[]).push(...Array.from({length:to-from+1},(_,index)=>from+index));
+  }
+  for(const [set,keys] of Object.entries(SETS))
+    assert.deepEqual(published[set],keys.map((_,index)=>index+1),set);
+  const matrix=[...text.matchAll(/\{set: (\w+), minutes: (\d+), runlimit: (\d+), limit: (\d+)\}/g)];
+  assert.deepEqual(matrix.map(row=>row[1]).sort(),Object.keys(SETS).sort());
+  for(const row of matrix)assert.ok(Number(row[3])<Number(row[4]));
+});
+
+test('linux soak: the stand-in replaces one property and nothing else',()=>{
+  const text=read('tools/linux-soak/worker-preload.mjs');
+  assert.equal(text.match(/defineProperty/g).length,1);
+  assert.doesNotMatch(text,/register|console\./);
+});
+
+test('linux soak: no local path or local name in the public files',()=>{
+  const banned=[['C:','Users'].join('/'),['C:','Users'].join('\\'),['C:','','Users'].join('\\'),
+    ['.qa','local'].join('-'),['qa','src'].join('-')];
+  const word=new RegExp('\\b'+['R','W'].join('')+'\\b');
+  for(const name of FILES){
+    const text=read(name);
+    for(const piece of banned)assert.ok(!text.includes(piece),`${name}: ${banned.indexOf(piece)}`);
+    assert.doesNotMatch(text,word,name);
+  }
+});
+
+test('linux soak: the runner guard refuses elsewhere',()=>{
+  const env={GITHUB_ACTIONS:'true',RUNNER_TEMP:'/tmp/runner'};
+  assert.doesNotThrow(()=>assertRunner({platform:'linux',env}));
+  for(const value of [{platform:'win32',env},{platform:'linux',env:{RUNNER_TEMP:'/tmp/runner'}},
+    {platform:'linux',env:{GITHUB_ACTIONS:'true'}}])
+    assert.throws(()=>assertRunner(value),{code:'NOT_A_RUNNER'});
+  assert.deepEqual(parseArgs(['smoke','--minutes','0','--release','r','--dir','d','--sysctl-before','s']),
+    {set:'smoke',minutes:0,release:'r',dir:'d',sysctlBefore:'s'});
+  assert.throws(()=>parseArgs(['other','--release','r','--dir','d','--sysctl-before','s']),{code:'USAGE'});
+});
+
+test('linux soak: the disk of a folder on a partition is the whole disk',()=>{
+  const files={'/sys/devices/disk/sda/dev':'8:0\n'};
+  const io={dev:()=>2049n,realpath:name=>name==='/sys/dev/block/8:1'?'/sys/devices/disk/sda/sda1':name,
+    exists:name=>name==='/sys/devices/disk/sda/sda1/partition',read:name=>files[name],
+    isBlockDevice:name=>name==='/dev/sda'};
+  assert.equal(deviceNumber(2049n),'8:1');
+  assert.deepEqual(diskOf('/work',io),{device:'8:0',devicePath:'/dev/sda'});
+  assert.throws(()=>diskOf('/work',{...io,isBlockDevice:()=>false}),{code:'NOT_A_BLOCK_DEVICE'});
+});
+
+test('linux soak: unit and environment files',()=>{
+  const unit=unitText({workingDirectory:'/work/release',environmentFile:'/work/worker.env',
+    execStart:['/usr/bin/node','--import','/work/preload.mjs','/work/release/main.js'],devicePath:'/dev/sda',
+    bytesPerSecond:524288,logFile:'/work/worker.log'});
+  for(const line of ['StartLimitIntervalSec=0','Type=exec','KillMode=mixed','TimeoutStopSec=90','Restart=no',
+    'IOReadBandwidthMax=/dev/sda 524288','ExecStart=/usr/bin/node --import /work/preload.mjs /work/release/main.js'])
+    assert.ok(unit.split('\n').includes(line),line);
+  assert.equal(environmentText({A:'1',B:'unix:path=/run/user/1/bus'}),'A=1\nB=unix:path=/run/user/1/bus\n');
+  assert.throws(()=>environmentText({A:'two words'}),{code:'UNSAFE_UNIT_VALUE'});
+  assert.deepEqual(parseShow('ActiveState=active\nResult=success\n'),{ActiveState:'active',Result:'success'});
+});
+
+test('linux soak: reading the log, the unit list and the cgroup files',()=>{
+  const line=JSON.stringify({jobId:UUID,proof:'UNKNOWN_FINAL_CHARGED',reason:'/secret',terminalStage:'STOP',
+    stop:{launcherClosed:true,startRegistered:false,stopMs:3010,unit:'secret'}});
+  const found=parseTerminal(['text',line,'{broken',JSON.stringify({jobId:'x',proof:'UNCONFIRMED'})].join('\n'),UUID);
+  assert.equal(found.count,1);
+  assert.equal(found.record.proof,'UNKNOWN_FINAL_CHARGED');
+  assert.equal(found.record.reason,undefined);
+  assert.equal(found.record.stop.stopMs,3010);
+  assert.equal(Object.hasOwn(found.record.stop,'unit'),false);
+  assert.deepEqual(readyLines('Quant research storage lock at startup: NOT_NEEDED\n'+
+    'Dedicated PostgreSQL Quant research worker started\n'),{lock:'NOT_NEEDED',started:true});
+  assert.deepEqual(readyLines('starting\n'),{lock:null,started:false});
+  assert.deepEqual(parsePids('12\n34\n\n'),[12,34]);
+  assert.deepEqual(parseUnitList(`  ${UNIT} loaded active running x\nrobot-quant-other.service loaded\n`),[UNIT]);
+});
+
+test('linux soak: the sampler times the client and its unit',()=>{
+  let now=0,pids=[10],folders=[];
+  const names={10:'node',11:'node'};
+  const sampler=createSampler({workerDir:'/sys/fs/cgroup/app.slice/w.service',mainPid:10,clock:()=>now,
+    io:{pids:()=>pids,comm:pid=>names[pid],folders:()=>folders}});
+  const step=()=>{now++;sampler.tick();};
+  step();pids=[10,11];step();names[11]='systemd-run';step();folders=[UNIT];step();pids=[10];step();folders=[];step();
+  assert.deepEqual(sampler.seen,{spawnAt:3,clientGoneAt:5,clientSeenAt:4,registeredAt:4,unitGoneAt:6});
+});
