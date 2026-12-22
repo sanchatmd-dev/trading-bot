@@ -180,9 +180,28 @@ function liveGroup(pid) {
   return live;
 }
 
-async function runFixture(output) {
+// The frozen fixture finds `timeout` through PATH and requires GNU coreutils. Ubuntu 26.04 serves uutils under that
+// name and keeps the GNU binary as gnutimeout, so GNU goes first on PATH. A missing GNU binary fails; it never skips.
+const GNU_TIMEOUT = '/usr/bin/gnutimeout';
+
+function gnuTimeout(temp) {
+  const version = file => {
+    const probe = spawnSync(file, ['--version'], { encoding: 'utf8', timeout: 5000 });
+    return probe.error ? probe.error.code : probe.stdout.split('\n')[0];
+  };
+  const versions = { timeout: version('timeout') };
+  if (/GNU coreutils/.test(versions.timeout)) return { versions, env: process.env };
+  versions[GNU_TIMEOUT] = version(GNU_TIMEOUT);
+  assert.match(versions[GNU_TIMEOUT], /GNU coreutils/, `GNU timeout precondition unmet: ${JSON.stringify(versions)}`);
+  const bin = path.join(temp, 'bin');
+  fs.mkdirSync(bin);
+  fs.symlinkSync(GNU_TIMEOUT, path.join(bin, 'timeout'));
+  return { versions, env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` } };
+}
+
+async function runFixture(output, env) {
   const child = spawn(process.execPath, [path.join(fixture, derivedRunner), output], {
-    detached: true, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+    detached: true, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env,
   });
   let stdout = '', stderr = '', bytes = 0, failure = null;
   const timer = setTimeout(() => { failure = 'OUTER_WALL_55000MS'; signalGroup(child.pid); }, 55_000);
@@ -230,13 +249,19 @@ test('DP1-S derived r5 Linux GNU timeout signal ordering (synthetic seam only)',
   let passed = false;
   let cleanupSafe = true;
   try {
-    const execution = await runFixture(output);
+    const { versions, env } = gnuTimeout(temp);
+    t.diagnostic(JSON.stringify({ gnuTimeout: versions }));
+    const execution = await runFixture(output, env);
+    const evidence = stderrEvidence(execution.stderr, output);
     t.diagnostic(JSON.stringify({ outer: { status: execution.status, signal: execution.signal, failure: execution.failure,
-      stdout: execution.stdout.trim().slice(0, 4096), ...stderrEvidence(execution.stderr, output) } }));
-    assert.equal(execution.failure, null);
-    assert.equal(execution.signal, null);
-    assert.equal(execution.status, 0);
-    assert.equal(execution.stderr, '');
+      stdout: execution.stdout.trim().slice(0, 4096), ...evidence } }));
+    // One fact per line: the CI annotation cuts every line at 200 characters.
+    const reason = [`fixture status ${execution.status}, signal ${execution.signal}, failure ${execution.failure}`,
+      JSON.stringify(versions), `stdout: ${execution.stdout.trim().slice(0, 160)}`, `stderr: ${evidence.stderr}`].join('\n');
+    assert.equal(execution.failure, null, reason);
+    assert.equal(execution.signal, null, reason);
+    assert.equal(execution.status, 0, reason);
+    assert.equal(execution.stderr, '', reason);
     assert.deepEqual(JSON.parse(execution.stdout.trim()), { cases: 4, passed: 4 });
     const results = JSON.parse(fs.readFileSync(path.join(output, 'results.json'), 'utf8'));
     assert.equal(results.schema, 'dp1s-r5-linux-signal-v1');
