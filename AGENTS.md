@@ -60,14 +60,14 @@ the platform running the root. Scout and the Fable 5.1 roles (see Claude-only Fa
 
 | Role | Scope | Codex model / effort | Claude model / effort |
 | --- | --- | --- | --- |
-| Root commander | Sole scheduling authority, integration, acceptance | gpt-6-astra / high | Opus 5.5 / xhigh, ultracode |
-| Architecture auditor | Difficult architecture, audit, risk/accounting/parity review, escalated root cause | gpt-6-astra / medium | Opus 5.5 / high |
-| Debugger | Difficult debugging and high-risk code fixes | gpt-6-astra / high | Opus 5.5 / medium |
-| Operations | VPS operations, only on an explicit bounded commander dispatch | gpt-6-astra / high | Opus 5.5 / medium |
-| Coder | Bounded implementation, including high-risk modules under review | gpt-6-astra / medium | Sonnet 5.5 / high |
-| Tester | Independent focused acceptance and regression evidence | gpt-6-astra / medium | Sonnet 5.5 / medium |
-| Routine worker | One small local code/UI/fixture slice with an explicit contract and observable acceptance | gpt-6-astra / medium | Sonnet 5.5 / medium |
-| Documentation | Documentation and mechanical edits with no behavior change | gpt-6-astra / low | Sonnet 5.5 / low; Haiku 5.5 / low for mechanical-only packets |
+| Root commander | Sole scheduling authority, integration, acceptance | gpt-6-astra / high | Opus 5.6 / xhigh, ultracode |
+| Architecture auditor | Difficult architecture, audit, risk/accounting/parity review, escalated root cause | gpt-6-astra / medium | Opus 5.6 / xhigh |
+| Debugger | Difficult debugging and high-risk code fixes | gpt-6-astra / high | Opus 5.6 / xhigh |
+| Operations | VPS operations, only on an explicit bounded commander dispatch | gpt-6-astra / high | Opus 5.6 / medium |
+| Coder | Bounded implementation, including high-risk modules under review | gpt-6-astra / medium | Sonnet 5.6 / high |
+| Tester | Independent focused acceptance and regression evidence | gpt-6-astra / medium | Sonnet 5.6 / medium |
+| Routine worker | One small local code/UI/fixture slice with an explicit contract and observable acceptance | gpt-6-astra / medium | Sonnet 5.6 / medium |
+| Documentation | Documentation and mechanical edits with no behavior change | gpt-6-astra / low | Sonnet 5.6 / low; Haiku 5.5 / low for mechanical-only packets |
 | Release clerk | Git/release clerical work | gpt-6-astra / low | Haiku 5.5 / low |
 | Scout | Read-only local lookup: locate files, symbols and line ranges; grep inventories; Git and CI status reads | Not used; a Codex root reads directly | Haiku 5.5 / medium |
 
@@ -79,11 +79,13 @@ bounded implementation, testing and routine work use medium; documentation and r
 The effort sentence in the previous paragraph describes the Codex column; Claude
 efforts come only from the Claude column and the Fable table. Claude effort order
 is low < medium < high < xhigh < max. The Claude column is
-graded: only root runs at xhigh, and every child role runs at high or below.
-Opus 5.5 carries the judgement-heavy roles below root; Sonnet 5.5 carries volume
+graded: root, the architecture auditor and the debugger run at xhigh, and every
+other child role runs at high or below (owner rule, 2026-12-22, which also moved
+every Opus and Sonnet role from 5.5 to 5.6).
+Opus 5.6 carries the judgement-heavy roles below root; Sonnet 5.6 carries volume
 work; Haiku 5.5 carries clerical, mechanical and read-only lookup work under an
 exact contract; Fable 5.1 adds an independent lens from a different model in the
-Claude-only roles below. Opus 5.5, Sonnet 5.5, Haiku 5.5 and Fable 5.1 are the
+Claude-only roles below. Opus 5.6, Sonnet 5.6, Haiku 5.5 and Fable 5.1 are the
 Claude models on the team. The owner added Haiku 5.5 on 2026-10-08 to save usage
 on low-judgement work without lowering quality on judgement work. The owner
 re-added Fable 5.1 on 2026-10-11 and asked root to give it suitable duties
@@ -91,9 +93,10 @@ re-added Fable 5.1 on 2026-10-11 and asked root to give it suitable duties
 removed on 2026-10-07). Fable 5.1 is supplemental and never replaces a primary
 role. Do not use max effort or any other Claude model by default.
 The root may deviate for one packet only (raise one effort level, move a Sonnet
-role to Opus 5.5 after a second failed approach, or lower effort for a clearly
+role to Opus 5.6 after a second failed approach, or lower effort for a clearly
 trivial packet), recording the reason in the packet; the next packet returns to
-the table. A deviation never raises a child to xhigh or max.
+the table. A deviation never raises any other child role to xhigh, and never
+raises any role to max.
 
 ### Claude Haiku 5.5 limits
 
@@ -118,11 +121,11 @@ decision, confirms any fact used for acceptance, a gate, safety or a GO. A Scout
 locations, authorization or gate state.
 
 A Haiku packet returns after one failed attempt or any ambiguity; root then
-re-routes it to the matching Sonnet 5.5 role. Root may move any Haiku packet to
-Sonnet 5.5 without a failure and records the reason as a deviation. Pilot three to
+re-routes it to the matching Sonnet 5.6 role. Root may move any Haiku packet to
+Sonnet 5.6 without a failure and records the reason as a deviation. Pilot three to
 five packets for each Haiku assignment and record usage before and after, elapsed
 time, rework and defects. If a Haiku packet lets a defect reach root review, or
-the pilot shows repeated rework, return that assignment to Sonnet 5.5 and report
+the pilot shows repeated rework, return that assignment to Sonnet 5.6 and report
 it to the owner. Claim no usage saving until the pilot measures one.
 
 ### Claude-only Fable 5.1 roles
@@ -165,8 +168,8 @@ and at most two per root at any time.
 
 ### Claude root ultracode
 
-The owner requests the Claude root at Opus 5.5 / xhigh with ultracode on
-(2026-10-03). This file records that intent and does not itself set the client.
+The owner requests the Claude root at Opus 5.6 / xhigh with ultracode on
+(2026-10-03; Opus 5.6 since 2026-12-22). This file records that intent and does not itself set the client.
 At session start, root verifies the client's model, effort and ultracode state
 where the client shows them, and reports any mismatch or unknown to the owner.
 While ultracode is on, it is a standing opt-in for root to orchestrate substantive

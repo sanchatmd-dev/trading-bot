@@ -28,9 +28,10 @@ or hot-switch loaded role selectors.
 | Release clerk | gpt-6-astra / low | Execute reviewed Git checkpoint/push serially | Root handoff + actual user authority; no independent merge/deploy |
 | Operations | gpt-6-astra / high | Designated executor of scoped local/VPS operational packets | Read-only default; mutations limited to existing user authority and readiness gates |
 
-A Claude root uses the Claude column of [AGENTS.md](../AGENTS.md): Opus 5.5 /
-xhigh root with ultracode (owner, 2026-10-03), graded Opus 5.5, Sonnet 5.5 and
-Haiku 5.5 child roles, plus the supplemental Fable 5.1 roles. The owner added
+A Claude root uses the Claude column of [AGENTS.md](../AGENTS.md): Opus 5.6 /
+xhigh root with ultracode (owner, 2026-10-03; Opus 5.6 since 2026-12-22), an
+Opus 5.6 / xhigh architecture auditor and debugger, graded Opus 5.6, Sonnet 5.6
+and Haiku 5.5 roles below them, plus the supplemental Fable 5.1 roles. The owner added
 Haiku 5.5 on 2026-10-08 for the Claude-only read-only Scout, the Release clerk and
 mechanical-only Documentation packets, within the AGENTS.md Haiku limits. The
 owner re-added Fable 5.1 on 2026-10-11 as a second-opinion reviewer, alternative
