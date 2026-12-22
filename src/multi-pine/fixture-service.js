@@ -16,7 +16,7 @@ import {MP_CODES} from './codes.js';
  * imports this module (test/mp-run-store-static-isolation.test.js), and it writes only the member-set and run-store tables.
  *
  * Configuration (constructor, never request input): db (fixture role), store (the Store built on THE SAME db object, so every read of the admission transaction uses its
- * handle), readBotState({bot_id}) (MUST be storeBotState({store}) over that same store: a reader on another handle reads the Bot state outside the T2 snapshot), clock() in epoch ms, engineHash and supported_source_hash (64 hex characters each).
+ * handle), readBotState({bot_id}) (MUST be storeBotState({store}) over that same store: a reader on another handle reads the Bot state outside the T2 snapshot), clock() in epoch ms, engineHash and supported_source_hash (64 hex characters each), pause(ms) (the wait before a T2 retry; the default is a timer, a test passes a stub).
  *
  * admit(input): input is a closed key list, {owner_id, bot_id, fixture, idempotency_key, member_deployments, bridge_domains, dataset, budget, seed} plus the optional
  * parameter_slots (absent or empty) and deadline_seconds (whole seconds 60 to 900, default 900 as in the one-Pine job). Steps, in this order:
@@ -29,6 +29,7 @@ import {MP_CODES} from './codes.js';
  *      the dataset span of CONTENT_DIGEST_SQL and the capital accounts read in the transaction, buildMultiResearchContract, insertMultiRun;
  *   6. T2 restarts on 40001, 40P01 and a lost idempotency-key race, at most RUN_STORE_MAX_RETRIES times; every attempt after the first calls findMultiRunByKey first (X6)
  *      outside the transaction, and every attempt, the first included, looks the key up inside it, so a run that a competitor committed is loaded and not checked again. After the last retry the last database error is rethrown, as appendRunEvent does;
+ *      a retry first waits retryPauseMs(tries) outside any transaction: the competitor that made the attempt fail can still be writing its commit, not yet visible to a new snapshot, and a retry at once would fail on it again;
  *   7. every refusal inside T2 is THROWN out of the transaction callback (so ROLLBACK runs) and mapped to a result outside it, never returned from inside.
  * Result: {ok:true, action:'ADMIT'|'LOAD', run:{run_id, contract_hash, status, owner_recommendation_ready:false}} (status ADMITTED on ADMIT, the stored run's current
  * status on LOAD) or {ok:false, code, diagnostic}. Refusal codes are the existing MP_CODES, one-Pine codes (RS-4) and the run-store NOT_FOUND. A diagnostic carries only
@@ -41,6 +42,10 @@ import {MP_CODES} from './codes.js';
  */
 
 export const DEFAULT_DEADLINE_SECONDS=900,MIN_DEADLINE_SECONDS=60,MAX_DEADLINE_SECONDS=900;
+/** The wait before T2 retry `tries` (1 to RUN_STORE_MAX_RETRIES), in milliseconds: the base doubles with each retry and jitter adds up to the same again (50 to 100, 100 to 200, 200 to 400). */
+export const RETRY_PAUSE_BASE_MS=50;
+export const retryPauseMs=(tries,random=Math.random)=>{const base=RETRY_PAUSE_BASE_MS*2**(tries-1);return base+Math.floor(random()*(base+1));};
+const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 
 const INPUT_KEYS=['owner_id','bot_id','fixture','idempotency_key','member_deployments','parameter_slots','bridge_domains','dataset','budget','seed','deadline_seconds'];
 const REQUIRED_KEYS=['owner_id','bot_id','fixture','idempotency_key','member_deployments','bridge_domains','dataset','budget','seed'];
@@ -137,16 +142,17 @@ async function readSpan(db,dataset,profile) {
 }
 
 export class MultiPineFixtureService {
-  #db;#store;#readBotState;#clock;#engineHash;#supported;
+  #db;#store;#readBotState;#clock;#engineHash;#supported;#pause;
 
-  constructor({db,store,readBotState,clock=Date.now,engineHash,supported_source_hash}={}) {
+  constructor({db,store,readBotState,clock=Date.now,engineHash,supported_source_hash,pause=sleep}={}) {
     if(!db||typeof db.query!=='function'||typeof db.transaction!=='function')throw new TypeError('MultiPineFixtureService: db is required');
     if(!store||store.db!==db||typeof store.ownsBot!=='function'||typeof store.userById!=='function'||typeof store.paperAccounts!=='function')throw new TypeError('MultiPineFixtureService: store must be a Store on the same db');
     if(typeof readBotState!=='function')throw new TypeError('MultiPineFixtureService: readBotState is required');
     if(typeof clock!=='function')throw new TypeError('MultiPineFixtureService: clock must be a function');
     if(typeof engineHash!=='string'||!HEX64.test(engineHash))throw new TypeError('MultiPineFixtureService: engineHash must be 64 hex characters');
     if(typeof supported_source_hash!=='string'||!HEX64.test(supported_source_hash))throw new TypeError('MultiPineFixtureService: supported_source_hash must be 64 hex characters');
-    this.#db=db;this.#store=store;this.#readBotState=readBotState;this.#clock=clock;this.#engineHash=engineHash;this.#supported=supported_source_hash;
+    if(typeof pause!=='function')throw new TypeError('MultiPineFixtureService: pause must be a function');
+    this.#db=db;this.#store=store;this.#readBotState=readBotState;this.#clock=clock;this.#engineHash=engineHash;this.#supported=supported_source_hash;this.#pause=pause;
   }
 
   async admit(input) {
@@ -168,6 +174,8 @@ export class MultiPineFixtureService {
     let last;
     for(let tries=0;tries<=RUN_STORE_MAX_RETRIES;tries++) {
       if(tries>0) {
+        // The failed attempt is rolled back and no transaction is open: let the competitor finish its commit, then look its run up.
+        await this.#pause(retryPauseMs(tries));
         const winner=await this.#replay(owner_id,bot_id,idempotency_key,submission_hash);
         if(winner!==null)return winner;
       }

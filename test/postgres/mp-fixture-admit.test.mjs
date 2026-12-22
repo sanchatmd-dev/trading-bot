@@ -147,10 +147,10 @@ const namesOf=world=>world.specs.map(m=>({pine_import_id:m.pine,deployment_id:m.
 const keyOf=()=>'fa-key-'+randomUUID().replaceAll('-','');
 const inputOf=(world,over={})=>({owner_id:world.id,bot_id:world.bot,fixture:true,idempotency_key:keyOf(),member_deployments:namesOf(world),bridge_domains:structuredClone(DOMAINS),
   dataset:{...DATASET},budget:{candidates:30},seed:42,...over});
-/** The service on a handle: its Store is built on the same handle, and the real storeBotState reads the Bot state through it. */
+/** The service on a handle: its Store is built on the same handle, and the real storeBotState reads the Bot state through it. The wait before a T2 retry is a stub; pause:undefined takes the real one. */
 function serviceOn(handle,over={}){
   const own=new Store(handle);
-  return new MultiPineFixtureService({db:handle,store:own,readBotState:storeBotState({store:own,defaultRisk:POLICY}),clock:()=>NOW,engineHash:ENGINE,supported_source_hash:SUPPORTED,...over});
+  return new MultiPineFixtureService({db:handle,store:own,readBotState:storeBotState({store:own,defaultRisk:POLICY}),clock:()=>NOW,engineHash:ENGINE,supported_source_hash:SUPPORTED,pause:async()=>{},...over});
 }
 let service;
 const admit=(world,over={},target=service)=>target.admit(inputOf(world,over));
@@ -647,7 +647,8 @@ test('race: callers that admit the same request at the same moment end with one 
   for(let round=0;round<3;round++) {
     const world=await newWorld({count:round===1?3:2});
     const input=inputOf(world);
-    const services=[serviceOn(fx),serviceOn(fx2),serviceOn(fx),serviceOn(fx2)];
+    // The real wait: a loser that fails while the winner is still committing must not use its tries up inside that commit.
+    const services=[fx,fx2,fx,fx2].map(handle=>serviceOn(handle,{pause:undefined}));
     const outs=await Promise.all(services.map(s=>s.admit(input)));
     for(const out of outs)assert.equal(out.ok,true,'round '+round+': '+JSON.stringify(out));
     assert.equal(new Set(outs.map(out=>out.run.run_id)).size,1,'one run id');
