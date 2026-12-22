@@ -18,9 +18,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {set: smoke, minutes: 0, runlimit: 10, limit: 18}
-          - {set: control, minutes: 0, runlimit: 10, limit: 18}
-          - {set: plain, minutes: 25, runlimit: 36, limit: 48}
+          - {set: smoke, shard: 1, minutes: 0, runlimit: 10, limit: 18}
+          - {set: control, shard: 1, minutes: 0, runlimit: 10, limit: 18}
+          - {set: plain, shard: 1, minutes: 40, runlimit: 52, limit: 70}
+          - {set: plain, shard: 2, minutes: 40, runlimit: 52, limit: 70}
+          - {set: plain, shard: 3, minutes: 40, runlimit: 52, limit: 70}
+          - {set: plain, shard: 4, minutes: 40, runlimit: 52, limit: 70}
     services:
       postgres:
         image: postgres:16-alpine
@@ -50,7 +53,7 @@ jobs:
         working-directory: release
         timeout-minutes: 5
         run: |
-          npm ci || { echo "::error title=LINUX_SOAK ${{ matrix.set }}::release dependencies failed"; exit 1; }
+          npm ci || { echo "::error title=LINUX_SOAK ${{ matrix.set }} ${{ matrix.shard }}::release dependencies failed"; exit 1; }
       # A missing socket or controller does not stop the job here: the tool reports it in its own lines.
       - name: Start a lingering user manager with delegated controllers
         timeout-minutes: 5
@@ -92,13 +95,14 @@ jobs:
         if: always() && matrix.set == 'smoke'
         env:
           PUBLISH_SET: smoke
+          PUBLISH_SHARD: ${{ matrix.shard }}
           PUBLISH_FROM: '1'
           PUBLISH_TO: '9'
         run: |
           f="$RUNNER_TEMP/linux-soak/result.txt"
-          set -- LS_ENV:200 LS_SETUP:300 LS_STAGE:80 LS_J1:300 LS_J2:300 LS_RESTART:120 LS_STORE:200 LS_SMOKE:60 LS_FAULT:900
+          set -- LS_ENV:200 LS_SETUP:300 LS_STAGE:80 LS_J1:420 LS_J2:420 LS_RESTART:120 LS_STORE:200 LS_SMOKE:60 LS_FAULT:900
           if [ ! -f "$f" ] || [ "$(wc -l < "$f")" -ne "$#" ]; then
-            echo "::error title=LINUX_SOAK ${PUBLISH_SET}::no sanitized summary"
+            echo "::error title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD}::no sanitized summary"
             exit 1
           fi
           n=0
@@ -108,9 +112,9 @@ jobs:
             chars='A-Za-z0-9_.,:-'
             if [ "$k" = LS_FAULT ]; then chars='A-Za-z0-9_.,:/-'; fi
             if printf '%s\n' "$line" | grep -qE "^${k}=[${chars}]{1,${c}}\$"; then
-              if [ "$n" -ge "$PUBLISH_FROM" ] && [ "$n" -le "$PUBLISH_TO" ]; then echo "::notice title=LINUX_SOAK ${PUBLISH_SET} ${k}::${line}"; fi
+              if [ "$n" -ge "$PUBLISH_FROM" ] && [ "$n" -le "$PUBLISH_TO" ]; then echo "::notice title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD} ${k}::${line}"; fi
             else
-              echo "::error title=LINUX_SOAK ${PUBLISH_SET}::bad ${k} line"
+              echo "::error title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD}::bad ${k} line"
               exit 1
             fi
           done
@@ -118,13 +122,14 @@ jobs:
         if: always() && matrix.set == 'control'
         env:
           PUBLISH_SET: control
+          PUBLISH_SHARD: ${{ matrix.shard }}
           PUBLISH_FROM: '1'
           PUBLISH_TO: '7'
         run: |
           f="$RUNNER_TEMP/linux-soak/result.txt"
-          set -- LS_ENV:200 LS_SETUP:300 LS_STAGE:80 LS_CA:300 LS_CB:300 LS_CONTROL:60 LS_FAULT:900
+          set -- LS_ENV:200 LS_SETUP:300 LS_STAGE:80 LS_CA:420 LS_CB:420 LS_CONTROL:60 LS_FAULT:900
           if [ ! -f "$f" ] || [ "$(wc -l < "$f")" -ne "$#" ]; then
-            echo "::error title=LINUX_SOAK ${PUBLISH_SET}::no sanitized summary"
+            echo "::error title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD}::no sanitized summary"
             exit 1
           fi
           n=0
@@ -134,9 +139,9 @@ jobs:
             chars='A-Za-z0-9_.,:-'
             if [ "$k" = LS_FAULT ]; then chars='A-Za-z0-9_.,:/-'; fi
             if printf '%s\n' "$line" | grep -qE "^${k}=[${chars}]{1,${c}}\$"; then
-              if [ "$n" -ge "$PUBLISH_FROM" ] && [ "$n" -le "$PUBLISH_TO" ]; then echo "::notice title=LINUX_SOAK ${PUBLISH_SET} ${k}::${line}"; fi
+              if [ "$n" -ge "$PUBLISH_FROM" ] && [ "$n" -le "$PUBLISH_TO" ]; then echo "::notice title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD} ${k}::${line}"; fi
             else
-              echo "::error title=LINUX_SOAK ${PUBLISH_SET}::bad ${k} line"
+              echo "::error title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD}::bad ${k} line"
               exit 1
             fi
           done
@@ -145,13 +150,14 @@ jobs:
         if: always() && matrix.set == 'plain'
         env:
           PUBLISH_SET: plain
+          PUBLISH_SHARD: ${{ matrix.shard }}
           PUBLISH_FROM: '1'
           PUBLISH_TO: '7'
         run: |
           f="$RUNNER_TEMP/linux-soak/result.txt"
           set -- LS_ENV:200 LS_SETUP:300 LS_STAGE:80 LS_COUNT:160 LS_LEAK:240 LS_RATE:160 LS_CASES:240 LS_PROOF:300 LS_OFFSET:160 LS_REG:300 LS_STOPMS:160 LS_FIRST:700 LS_VERDICT:160 LS_FAULT:900
           if [ ! -f "$f" ] || [ "$(wc -l < "$f")" -ne "$#" ]; then
-            echo "::error title=LINUX_SOAK ${PUBLISH_SET}::no sanitized summary"
+            echo "::error title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD}::no sanitized summary"
             exit 1
           fi
           n=0
@@ -161,9 +167,9 @@ jobs:
             chars='A-Za-z0-9_.,:-'
             if [ "$k" = LS_FAULT ]; then chars='A-Za-z0-9_.,:/-'; fi
             if printf '%s\n' "$line" | grep -qE "^${k}=[${chars}]{1,${c}}\$"; then
-              if [ "$n" -ge "$PUBLISH_FROM" ] && [ "$n" -le "$PUBLISH_TO" ]; then echo "::notice title=LINUX_SOAK ${PUBLISH_SET} ${k}::${line}"; fi
+              if [ "$n" -ge "$PUBLISH_FROM" ] && [ "$n" -le "$PUBLISH_TO" ]; then echo "::notice title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD} ${k}::${line}"; fi
             else
-              echo "::error title=LINUX_SOAK ${PUBLISH_SET}::bad ${k} line"
+              echo "::error title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD}::bad ${k} line"
               exit 1
             fi
           done
@@ -171,13 +177,14 @@ jobs:
         if: always() && matrix.set == 'plain'
         env:
           PUBLISH_SET: plain
+          PUBLISH_SHARD: ${{ matrix.shard }}
           PUBLISH_FROM: '8'
           PUBLISH_TO: '14'
         run: |
           f="$RUNNER_TEMP/linux-soak/result.txt"
           set -- LS_ENV:200 LS_SETUP:300 LS_STAGE:80 LS_COUNT:160 LS_LEAK:240 LS_RATE:160 LS_CASES:240 LS_PROOF:300 LS_OFFSET:160 LS_REG:300 LS_STOPMS:160 LS_FIRST:700 LS_VERDICT:160 LS_FAULT:900
           if [ ! -f "$f" ] || [ "$(wc -l < "$f")" -ne "$#" ]; then
-            echo "::error title=LINUX_SOAK ${PUBLISH_SET}::no sanitized summary"
+            echo "::error title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD}::no sanitized summary"
             exit 1
           fi
           n=0
@@ -187,10 +194,10 @@ jobs:
             chars='A-Za-z0-9_.,:-'
             if [ "$k" = LS_FAULT ]; then chars='A-Za-z0-9_.,:/-'; fi
             if printf '%s\n' "$line" | grep -qE "^${k}=[${chars}]{1,${c}}\$"; then
-              if [ "$n" -ge "$PUBLISH_FROM" ] && [ "$n" -le "$PUBLISH_TO" ]; then echo "::notice title=LINUX_SOAK ${PUBLISH_SET} ${k}::${line}"; fi
-              if [ "$k" = LS_VERDICT ] && [[ "$line" == *PASS_WITH_EARLY_STOP* ]]; then echo "::warning title=LINUX_SOAK ${PUBLISH_SET}::passed with early stops, see asday in LS_VERDICT"; fi
+              if [ "$n" -ge "$PUBLISH_FROM" ] && [ "$n" -le "$PUBLISH_TO" ]; then echo "::notice title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD} ${k}::${line}"; fi
+              if [ "$k" = LS_VERDICT ] && [[ "$line" == *PASS_WITH_EARLY_STOP* ]]; then echo "::warning title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD}::passed with early stops, see asday in LS_VERDICT"; fi
             else
-              echo "::error title=LINUX_SOAK ${PUBLISH_SET}::bad ${k} line"
+              echo "::error title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD}::bad ${k} line"
               exit 1
             fi
           done

@@ -3,10 +3,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {asDay,caseLabel,controlVerdict,isEarlyStop,isNoRun,kindVerdict,leakItems,leakLabel,margin,percentile,
-  smokeVerdict,storeSummary,upperBoundZero} from '../tools/linux-soak/classify.mjs';
+import {asDay,caseLabel,controlVerdict,isBad,isEarlyStop,isNoRun,kindVerdict,leakItems,leakLabel,margin,passed,
+  percentile,smokeVerdict,stopProblem,storeSummary,upperBoundZero} from '../tools/linux-soak/classify.mjs';
 import {assertRunner,deviceNumber,diskOf,environmentText,parseShow,unitText} from '../tools/linux-soak/host.mjs';
-import {caseGroup,cleanFault,linePattern,PARTS,render,SETS,tellingLines,WORDS} from '../tools/linux-soak/lines.mjs';
+import {caseGroup,cleanFault,linePattern,PARTS,recordTokens,render,SETS,tellingLines,WORDS}
+  from '../tools/linux-soak/lines.mjs';
 import {createSampler,parsePids,parseTerminal,parseUnitList,readyLines} from '../tools/linux-soak/observe.mjs';
 import {blankState,conclude,parseArgs,tally} from '../tools/linux-soak/soak.mjs';
 
@@ -58,6 +59,38 @@ test('linux soak: every case label has its row',()=>{
   assert.equal(caseGroup('F2S'),'F2S');
 });
 
+test('linux soak: the boundaries and the order of the case rules',()=>{
+  const late=extra=>({terminal:{stop:stop({startRegistered:false,stopMs:3000,...extra})}});
+  const rows=[
+    ['F1F2',unregistered({...late(),spawnAt:null})],
+    ['F2N',unregistered({clientGoneAt:4000,clientSeenAt:3990})],
+    ['F2N',unregistered({clientSeenAt:4000})],
+    ['F1',unregistered({signalAt:2000,clientGoneAt:4500,clientSeenAt:4490})],
+    ['F1',unregistered({terminal:{stop:stop({startRegistered:false,pendingStartsExcluded:false,stopMs:2990})}})],
+    ['F5',{terminal:{stop:stop({pendingStartsExcluded:false,physicalStopped:false})}}],
+    ['UNLINK_SCRATCH_MISMATCH',{terminal:{stop:stop({cleanup:'FAILED',cleanupCause:'SCRATCH_MISMATCH'})}}],
+    ['UNLINK_UNKNOWN',{terminal:{stop:stop({cleanup:'FAILED',cleanupCause:undefined})}}],
+    ['NO_START',{terminal:{startAbort:'CAS_SKIPPED',stop:stop()}}],
+    ['NO_LINE',{terminal:null,unitResult:null}],
+  ];
+  for(const [wanted,evidence] of rows)assert.equal(caseLabel(evidence),wanted);
+});
+
+test('linux soak: a started unit needs a confirmed stop and cleanup',()=>{
+  const launches=['STOP_PROVEN'];
+  const proven=extra=>({proof:'UNKNOWN_FINAL_CHARGED',stop:stop(extra)});
+  assert.equal(stopProblem({terminal:proven(),launches}),false);
+  assert.equal(stopProblem({terminal:null,launches}),false);
+  assert.equal(stopProblem({terminal:{proof:'NO_START_PROVEN',stop:null},launches}),false);
+  assert.equal(stopProblem({terminal:{proof:'UNCONFIRMED',stop:null},launches}),true);
+  assert.equal(stopProblem({terminal:{proof:'UNCONFIRMED',stop:null},launches:[]}),false);
+  for(const change of [{physicalStopped:false},{cleanup:'FAILED'},{cleanupCause:'SCRATCH_MISMATCH'}]){
+    assert.equal(stopProblem({terminal:proven(change),launches}),true,JSON.stringify(change));
+    assert.equal(stopProblem({terminal:proven(change),launches:[]}),false);
+  }
+  assert.ok(WORDS.stepWord.includes('proof'));
+});
+
 const summary=(root=[],ledger=[])=>storeSummary({root,ledger});
 const record=(extra,name=UUID+'.json')=>({name,record:{pendingName:'.pending-'+UUID,...extra}});
 
@@ -82,6 +115,10 @@ test('linux soak: every store class has its row',()=>{
     assert.deepEqual(leakItems({store,jobStatus:'CANCELLED',released:true}),[item]);
     assert.ok(WORDS.leak.includes(item),item);
   }
+  assert.deepEqual(summary([{name:'stray.json.tmp',type:'file',size:1}]).classes,['TMP']);
+  assert.deepEqual(summary([],[{name:UUID+'.json',record:null}]).classes,['UNKNOWN']);
+  const sizes=[0,100,4096,5000].map(size=>({name:'.pending-'+UUID,type:'file',size}));
+  assert.deepEqual(summary(sizes).readinessFileSizes,['0','small','4096','other']);
 });
 
 test('linux soak: what counts as left behind',()=>{
@@ -93,6 +130,9 @@ test('linux soak: what counts as left behind',()=>{
   const newDataset={records:1,pending:1};
   assert.deepEqual(leakItems({store:leftover,jobStatus:'CANCELLED',released:true,newDataset}),[]);
   assert.deepEqual(leakItems({store:leftover,jobStatus:'CANCELLED',released:false,newDataset}),['dsearly']);
+  assert.deepEqual(leakItems({store:leftover,jobStatus:'CANCELLED',newDataset:{records:0,pending:1}}),['dsearly']);
+  for(const jobStatus of ['QUEUED','RUNNING','STOPPING'])
+    assert.deepEqual(leakItems({store,jobStatus}),['openjob'],jobStatus);
 });
 
 test('linux soak: early stop, no run and margin',()=>{
@@ -102,6 +142,9 @@ test('linux soak: early stop, no run and margin',()=>{
   const terminal={proof:'UNCONFIRMED',stop:null};
   assert.equal(isNoRun({terminal,launches:[],jobStatus:'CANCELLED'}),true);
   assert.equal(isNoRun({terminal,launches:['SPAWNED'],jobStatus:'CANCELLED'}),false);
+  assert.equal(isNoRun({terminal:{...terminal,stop:stop()},launches:[],jobStatus:'CANCELLED'}),false);
+  assert.equal(isNoRun({terminal:{...terminal,terminalStage:'STOP'},launches:[],jobStatus:'CANCELLED'}),false);
+  assert.equal(isNoRun({terminal,launches:[],jobStatus:'STOPPING'}),false);
   assert.equal(margin({registeredAt:1400,signalAt:1000,spawnAt:1100,showMs:20}),2655);
   assert.equal(margin({registeredAt:null,signalAt:1000,spawnAt:1100,showMs:20}),null);
   assert.equal(percentile([5,1,3,2,4],50),3);
@@ -128,6 +171,14 @@ test('linux soak: every verdict has its row',()=>{
   // A failed 75 s wait that leaves the job STOPPING is a leak, not a broken cycle.
   assert.equal(smokeVerdict({j1:seen({deviation:'end',leakItems:['openjob']})}).verdict,'LEAK');
   assert.equal(smokeVerdict({...good,done:false}).verdict,'NOT_DONE');
+  assert.equal(smokeVerdict({...good,j2:seen({offsetMs:500})}).verdict,'PASS');
+  assert.deepEqual(smokeVerdict({...good,restart:{...good.restart,deviation:'watch'}}),
+    {verdict:'DEVIATION',step:'watch'});
+  assert.equal(smokeVerdict({...good,restart:null}).verdict,'NOT_DONE');
+  assert.equal(isBad(seen()),false);
+  for(const change of [{leakItems:['lock']},{deviation:'end'},{broken:'claim'}])
+    assert.equal(isBad(seen(change)),true,JSON.stringify(change));
+  assert.equal(passed('PASS_LOW_MARGIN'),false);
 
   const a={leakItems:['readrec','openjob'],label:'F2N',readinessRecords:1,jobStatus:'STOPPING',launches:['SPAWNED']};
   const b={leakItems:['openjob'],label:'F1'};
@@ -135,12 +186,17 @@ test('linux soak: every verdict has its row',()=>{
   assert.equal(controlVerdict({a:{...a,leakItems:[]},b}),'CONTROL_BLIND');
   assert.equal(controlVerdict({a,b:{...b,label:'OTHER'}}),'CONTROL_BLIND');
   assert.equal(controlVerdict({a:null,b}),'CONTROL_BLIND');
+  for(const change of [{readinessRecords:0},{jobStatus:'CANCELLED'},{launches:['STOP_PROVEN']}])
+    assert.equal(controlVerdict({a:{...a,...change},b}),'CONTROL_BLIND',JSON.stringify(change));
+  assert.equal(controlVerdict({a,b:{...b,leakItems:[]}}),'CONTROL_BLIND');
 
   const j2={jobStatus:'CANCELLED',diagnostic:null,hasResult:false,attempts:1,unit:'clean',newRecords:2};
   assert.equal(asDay({j2,cycleBad:false}),true);
   assert.equal(asDay({j2:{...j2,newRecords:3},cycleBad:false}),false);
   assert.equal(asDay({j2:{...j2,diagnostic:'RESEARCH_INTERRUPTED'},cycleBad:false}),false);
   assert.equal(asDay({j2,cycleBad:true}),false);
+  for(const change of [{attempts:2},{hasResult:true},{unit:'unclean'},{late:true},{jobStatus:'STOPPING'}])
+    assert.equal(asDay({j2:{...j2,...change},cycleBad:false}),false,JSON.stringify(change));
 });
 
 const stopRecord=extra=>({kind:'term',broken:null,deviation:null,leakItems:[],label:'',offsetMs:40,
@@ -190,9 +246,86 @@ test('linux soak: counting and verdict of the plain set',()=>{
   assert.equal(failed.verdict.cancel.verdict,'BROKEN');
 });
 
-const HOSTILE='/home/someone/secret text\n%0A::error::'+'q'.repeat(3000);
+test('linux soak: each red rule of the plain set alone keeps it red',()=>{
+  const cancel=extra=>({type:'full',j1:stopRecord({kind:'cancel',...extra}),j2:null,restart:null});
+  const run=(change,cancels=8)=>{
+    const state=plainRun(100,cancels);
+    change(state);
+    assert.equal(conclude('plain',state,{done:true}),false);
+    return state.verdict;
+  };
+  assert.equal(run(()=>{},7).cancel.verdict,'SMALL_N');
+  assert.equal(run(state=>tally(state,cancel({deviation:'end'}))).cancel.verdict,'DEVIATION');
+  const broken=run(state=>tally(state,{type:'short',j1:null,j2:stopRecord({broken:'claim'}),restart:null}));
+  assert.deepEqual(broken.term,{n:100,verdict:'BROKEN'});
+  assert.equal(run(state=>tally(state,cancel({marginMs:999}))).term.verdict,'PASS_LOW_MARGIN');
+  assert.equal(run(state=>{state.reg.margins.length=0;}).term.verdict,'PASS_LOW_MARGIN');
 
-function hostileState(){
+  const atFloor=plainRun(100,8);
+  tally(atFloor,cancel({marginMs:1000}));
+  assert.equal(conclude('plain',atFloor,{done:true}),true);
+});
+
+test('linux soak: a late stop has no offset',()=>{
+  const late=stopRecord({late:true,offsetMs:1797980000000});
+  assert.ok(recordTokens(late).includes('off_none'));
+  assert.ok(recordTokens(stopRecord()).includes('off_40'));
+  const state=blankState();
+  tally(state,{type:'short',j1:null,j2:late,restart:null});
+  assert.deepEqual(state.offsets.term,[]);
+});
+
+const lineOf=(set,state,key)=>render(set,state).find(line=>line.startsWith(key+'='));
+
+test('linux soak: the text of the lines',()=>{
+  const j2=stopRecord({leakItems:['openjob','lock'],label:'F1',readinessRecords:1,launches:['STOP_PROVEN','SPAWNED'],
+    deviation:'proof',answer:null,
+    terminal:{proof:'UNCONFIRMED',terminalStage:'CLEANUP',reason:'PROFILE_STOP_REQUESTED',
+      stop:{stopMs:200,cleanup:'FAILED',cleanupCause:'UNLINK_FAILED'}}});
+  assert.equal(lineOf('smoke',{...blankState(),j2,tries:2},'LS_J2'),
+    'LS_J2=job_CANCELLED,diag_none,spawn_yes,off_40,leak_openjob.lock,case_F1,rr_1,launch_STOP_PROVEN.SPAWNED,'+
+    'unit_clean,broken_none,dev_proof,proof_UNCONFIRMED,stage_CLEANUP,atsig_SPAWNED,late_no,answer_none,att_1,'+
+    'res_none,reg_30,stopms_200,tries_2,reason_PROFILE_STOP_REQUESTED,clean_FAILED,cause_UNLINK_FAILED');
+
+  const long='QUANT_IO_LAUNCH_CONFIGURATION_REQUIRED';
+  // A wide record: every leak item that is not a store class or a data set, and long words.
+  const wide=stopRecord({jobStatus:'SUCCEEDED',diagnostic:long,readinessRecords:1,label:'OTHER',
+    leakItems:['readrec','readfile','lock','unit','openlaunch','openop','openjob'],
+    launches:['STOP_PROVEN','STOP_PROVEN'],
+    terminal:{proof:'MEASURED_FINAL_SETTLED',terminalStage:'QUIESCENCE',reason:long,
+      stop:{stopMs:11000,cleanup:'FAILED',cleanupCause:'SCRATCH_MISMATCH'}}});
+  const wideState={...blankState(),j2:wide,tries:4,ca:wide};
+  for(const [set,key] of [['smoke','LS_J2'],['control','LS_CA']])
+    assert.ok(lineOf(set,wideState,key).endsWith(',cause_SCRATCH_MISMATCH'),key);
+
+  const leaking=plainRun(100,8);
+  tally(leaking,{type:'short',j1:null,j2:stopRecord({leakItems:['lock']}),restart:null});
+  tally(leaking,{type:'short',j1:null,j2:stopRecord({spawned:false,early:true}),restart:null});
+  assert.equal(lineOf('plain',leaking,'LS_RATE'),
+    'LS_RATE=term_1of101,term_ub_none,cancel_0of8,cancel_ub_31.23pct,early_1of102,nospawn_1');
+
+  const upTo=(count,from=0)=>Array.from({length:count},(_,index)=>from+index+1);
+  const reg={bench:upTo(100),show:upTo(20),margins:upTo(100,1000),cycles:upTo(100,200)};
+  assert.equal(lineOf('plain',{...blankState(),reg},'LS_REG'),
+    'LS_REG=bench_n_100,bench_p50_50,bench_p95_95,bench_p99_99,bench_max_100,show_p95_19,'+
+    'margin_min_atmost_1001,margin_p5_atmost_1005,reg_n_100,reg_p50_250,reg_p95_295,reg_p99_299,reg_max_300');
+
+  const counted={...blankState(),leaks:{dsover:3},proof:{proofs:{NO_RUN:2},stages:{}}};
+  assert.match(lineOf('plain',counted,'LS_LEAK'),/,dsover_3,/);
+  assert.match(lineOf('plain',counted,'LS_PROOF'),/,NO_RUN_2$/);
+
+  const fault={step:'probe',name:'Error',code:'X',message:'m'.repeat(400),
+    log:['l'.repeat(200),'two','three','four','five','six','seven','eight']};
+  assert.equal(lineOf('smoke',{...blankState(),fault},'LS_FAULT'),
+    `LS_FAULT=step_probe,Error,X,${'m'.repeat(300)},log,${'l'.repeat(150)},two,three,four,five,six,seven`);
+  assert.equal(cleanFault('x'.repeat(1000)).length,900);
+});
+
+const HOSTILE='/home/someone/secret text\n%0A::error::'+'q'.repeat(3000);
+// A short one as well: the long value alone is dropped by the cap of a line, so it cannot show a missing word list.
+const SHORT_HOSTILE='/secret %';
+
+function hostileState(HOSTILE){
   const record={kind:HOSTILE,jobStatus:HOSTILE,diagnostic:HOSTILE,spawned:HOSTILE,offsetMs:HOSTILE,leakItems:[HOSTILE],
     label:HOSTILE,readinessRecords:HOSTILE,launches:[HOSTILE],operations:[HOSTILE],unit:HOSTILE,broken:HOSTILE,
     deviation:HOSTILE,launchAtSignal:HOSTILE,late:HOSTILE,answer:HOSTILE,attempts:HOSTILE,hasResult:HOSTILE,
@@ -220,13 +353,16 @@ function hostileState(){
 
 test('linux soak: hostile values never reach a public line',()=>{
   for(const [set,keys] of Object.entries(SETS)){
-    for(const state of [hostileState(),{},blankState()]){
+    for(const state of [hostileState(HOSTILE),hostileState(SHORT_HOSTILE),{},blankState()]){
       const lines=render(set,state);
       assert.equal(lines.length,keys.length);
       keys.forEach(([key,cap],index)=>{
         assert.match(lines[index],linePattern(key,cap));
-        if(key!=='LS_FAULT')assert.doesNotMatch(lines[index],/secret|someone|qqqqq|\/|%/);
-        else assert.doesNotMatch(lines[index],/[\s%]/);
+        if(key!=='LS_FAULT'){
+          assert.doesNotMatch(lines[index],/secret|someone|qqqqq|\/|%/);
+          // The whole line must not have been dropped: each word list has to replace its own value.
+          assert.notEqual(lines[index],`${key}=other`);
+        }else assert.doesNotMatch(lines[index],/[\s%]/);
       });
     }
   }
@@ -259,9 +395,16 @@ test('linux soak: the workflow publishes exactly the lines of each set',()=>{
   }
   for(const [set,keys] of Object.entries(SETS))
     assert.deepEqual(published[set],keys.map((_,index)=>index+1),set);
-  const matrix=[...text.matchAll(/\{set: (\w+), minutes: (\d+), runlimit: (\d+), limit: (\d+)\}/g)];
-  assert.deepEqual(matrix.map(row=>row[1]).sort(),Object.keys(SETS).sort());
-  for(const row of matrix)assert.ok(Number(row[3])<Number(row[4]));
+  const matrix=[...text.matchAll(/\{set: (\w+), shard: (\d+), minutes: (\d+), runlimit: (\d+), limit: (\d+)\}/g)];
+  assert.equal(matrix.length,text.match(/- \{set: /g).length);
+  assert.deepEqual([...new Set(matrix.map(row=>row[1]))].sort(),Object.keys(SETS).sort());
+  assert.equal(new Set(matrix.map(row=>row[1]+' '+row[2])).size,matrix.length,'one job per set and shard');
+  for(const row of matrix)assert.ok(Number(row[4])<Number(row[5]));
+  for(const step of steps){
+    assert.ok(step.includes('\n          PUBLISH_SHARD: ${{ matrix.shard }}\n'));
+    for(const title of step.match(/title=[^:]+/g))
+      assert.match(title,/^title=LINUX_SOAK \$\{PUBLISH_SET\} \$\{PUBLISH_SHARD\}(?: \$\{k\})?$/);
+  }
 });
 
 test('linux soak: the stand-in replaces one property and nothing else',()=>{
@@ -323,6 +466,11 @@ test('linux soak: the lines of the log that say why the worker ended',()=>{
     "phase: 'limits'","cause: 'limits_mismatch'",'at fail (file:///work/io.js:6:43)']);
   assert.deepEqual(tellingLines('TypeError [ERR_INVALID_ARG_TYPE]: bad\n'),['TypeError [ERR_INVALID_ARG_TYPE]: bad']);
   assert.deepEqual(tellingLines('one\n\ntwo\nthree\nfour\n'),['two','three','four']);
+  const database=['error: relation "x" does not exist','    at parse (file:///work/pg.js:1:2) {',"  code: '42P01',",
+    "  routine: 'parserOpenTable'",'}','','Node.js v24.22.3',''].join('\n');
+  assert.deepEqual(tellingLines(database),['error: relation "x" does not exist',"code: '42P01'",
+    'at parse (file:///work/pg.js:1:2)']);
+  assert.deepEqual(tellingLines('Error: first\nRangeError: last\n'),['RangeError: last']);
   assert.deepEqual(tellingLines(''),[]);
   const line=render('smoke',{...blankState(),fault:{step:'probe',name:'Error',code:'WORKER_ENDED',message:'ended',
     log:tellingLines(uncaught)}}).at(-1);

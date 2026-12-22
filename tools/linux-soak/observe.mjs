@@ -121,9 +121,6 @@ export async function readFrom(file,offset){
   }finally{await handle.close();}
 }
 
-export const logTail=async(file,lines=3)=>
-  (await readFrom(file,0).catch(()=>'')).split('\n').filter(line=>line.trim()).slice(-lines);
-
 // The two lines the worker prints when it is up (quant-research-main.js of the tested release).
 export function readyLines(text){
   return {lock:/^Quant research storage lock at startup: ([A-Z_]+)$/m.exec(text)?.[1]??null,

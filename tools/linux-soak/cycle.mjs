@@ -6,7 +6,7 @@
 
 import {bounded,coded,killMain,killUnit,processAlive,resetFailed,sleep,startUnit,stopUnits,unitShow,until}
   from './host.mjs';
-import {isBad,isEarlyStop,isNoRun,leakItems,leakLabel,margin,newDatasetItems} from './classify.mjs';
+import {isBad,isEarlyStop,isNoRun,leakItems,leakLabel,margin,newDatasetItems,stopProblem} from './classify.mjs';
 import {claimRow,createSampler,jobState,logSize,parseTerminal,productUnits,readFrom,readyLines,storeState}
   from './observe.mjs';
 
@@ -116,7 +116,8 @@ export async function actAndStop(ctx,kind,{act='signal'}={}){
         signalAt=Date.now();
         await killMain(ctx.unit,'SIGTERM');
       }
-      if(signalAt!==null)record.offsetMs=signalAt-first.runStartedAt;
+      // Taken after the call has returned, so an upper value; the stop window rules keep signalAt.
+      if(signalAt!==null)record.offsetMs=Date.now()-first.runStartedAt;
 
       if(kind==='cancel'){
         mark('end');
@@ -157,10 +158,10 @@ export async function actAndStop(ctx,kind,{act='signal'}={}){
       mark('stop');
       const end=await stopWorker(ctx,worker?.mainPid);
       record.unit=end.word;record.unitResult=end.result;
-      if(acted&&end.word!=='clean')deviate('stop');
+      if((acted||record.late)&&end.word!=='clean')deviate('stop');
     }
   }catch(error){
-    if(acted)deviate('stop');else record.broken??='stop';
+    if(acted||record.late)deviate('stop');else record.broken??='stop';
     ctx.fault(error,'stop');
   }
   const seen=sampler?.stop()??null;
@@ -196,6 +197,7 @@ export async function actAndStop(ctx,kind,{act='signal'}={}){
       record.noRun=isNoRun({terminal:found.record,launches:state.launches,jobStatus:state.status});
       if(kind==='term')record.early=isEarlyStop(record);
     }
+    if(acted&&stopProblem({terminal:found.record,launches:state.launches}))deviate('proof');
     if(acted&&kind==='term'&&act==='signal'){
       if(state.status!=='CANCELLED'||state.hasResult||state.attempts!==1)deviate('result');
       // A job that ended before the run call writes no line; it then carries the reason itself.

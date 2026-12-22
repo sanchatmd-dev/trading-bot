@@ -119,6 +119,14 @@ export function leakLabel(items,evidence){
 export const isNoRun=({terminal,launches,jobStatus})=>terminal?.proof==='UNCONFIRMED'&&!terminal.terminalStage&&
   !terminal.stop&&launches.length===0&&jobStatus==='CANCELLED';
 
+/** A unit was started and the product itself did not confirm its stop and cleanup. */
+export function stopProblem({terminal,launches}){
+  if(!launches.length)return false;
+  if(terminal?.proof==='UNCONFIRMED')return true;
+  const stop=terminal?.stop;
+  return !!stop&&!(stop.physicalStopped===true&&stop.cleanup==='DONE'&&stop.cleanupCause==='NONE');
+}
+
 /** The job ended by its own stop before the signal had an effect. */
 export const isEarlyStop=({jobStatus,diagnostic,leakItems:items})=>jobStatus==='CANCELLED'&&!!diagnostic&&!items.length;
 

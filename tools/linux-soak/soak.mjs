@@ -73,7 +73,7 @@ export function tally(state,cycle){
     if(record.miss)state.counts.miss++;
     if(acted){
       state.counts[kind]++;
-      state.offsets[kind].push(record.offsetMs);
+      if(!record.late)state.offsets[kind].push(record.offsetMs);
       if(kind==='term')add(state.counts,AT_SIGNAL[record.launchAtSignal]??'at_none');
     }
     if(record.leakItems.length){
@@ -114,7 +114,8 @@ export function conclude(set,state,{done,failedPart=null}){
     state.control={verdict,a:state.ca?.label,b:state.cb?.label};
     return verdict==='CONTROL_OK';
   }
-  const lowMargin=state.reg.margins.length>0&&Math.min(...state.reg.margins)<MARGIN_FLOOR_MS;
+  // No margin at all counts as a low one: nothing shows that a start kept clear of the end of the window.
+  const lowMargin=!state.reg.margins.length||Math.min(...state.reg.margins)<MARGIN_FLOOR_MS;
   // A set-up part or a cycle that failed outright is BROKEN, but a leak that was already counted stays a leak.
   const of=(kind,early)=>({n:state.rate[kind].n,verdict:kindVerdict({done,leaks:state.rate[kind].leaks,
     n:state.rate[kind].n,min:MINIMUM[kind],broken:state.counts.broken+(failedPart?1:0),

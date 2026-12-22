@@ -7,12 +7,12 @@
 import {percentile,upperBoundZero} from './classify.mjs';
 
 export const SETS=Object.freeze({
-  smoke:Object.freeze([['LS_ENV',200],['LS_SETUP',300],['LS_STAGE',80],['LS_J1',300],['LS_J2',300],
+  smoke:Object.freeze([['LS_ENV',200],['LS_SETUP',300],['LS_STAGE',80],['LS_J1',420],['LS_J2',420],
     ['LS_RESTART',120],['LS_STORE',200],['LS_SMOKE',60],['LS_FAULT',900]]),
   plain:Object.freeze([['LS_ENV',200],['LS_SETUP',300],['LS_STAGE',80],['LS_COUNT',160],['LS_LEAK',240],
     ['LS_RATE',160],['LS_CASES',240],['LS_PROOF',300],['LS_OFFSET',160],['LS_REG',300],['LS_STOPMS',160],
     ['LS_FIRST',700],['LS_VERDICT',160],['LS_FAULT',900]]),
-  control:Object.freeze([['LS_ENV',200],['LS_SETUP',300],['LS_STAGE',80],['LS_CA',300],['LS_CB',300],
+  control:Object.freeze([['LS_ENV',200],['LS_SETUP',300],['LS_STAGE',80],['LS_CA',420],['LS_CB',420],
     ['LS_CONTROL',60],['LS_FAULT',900]]),
 });
 
@@ -22,7 +22,7 @@ export const PARTS=Object.freeze(['guard','release','sysctl','delegate','device'
 
 /** Steps of a cycle. */
 export const STEPS=Object.freeze(['enqueue','start','claim','signal','answer','end','settle','idle','stop','exit',
-  'result','line','terminal','restart','watch','collect','bench','cleanup','newworld']);
+  'result','line','terminal','restart','watch','collect','bench','cleanup','newworld','proof']);
 
 // The words below are copied from the product sources of the tested release.
 const STATUS=['QUEUED','RUNNING','PAUSED','STOPPING','CANCELLED','SUCCEEDED'];
@@ -100,7 +100,8 @@ export function cleanFault(text,cap=900){
   return String(text).replace(/[^A-Za-z0-9_.,:/-]/g,'_').replace(/_+/g,'_').slice(0,cap)||'none';
 }
 
-const ERROR_LINE=/^(?:Uncaught )?[A-Za-z]*Error(?: \[[A-Z0-9_]+\])?(?::|$)/;
+// A PostgreSQL error is printed with the name `error`.
+const ERROR_LINE=/^(?:Uncaught )?(?:[A-Za-z]*Error|error)(?: \[[A-Z0-9_]+\])?(?::|$)/;
 const ERROR_FIELD=/^(?:code|phase|cause|filesystem_marker|syscall|constraint|detail): /;
 
 /**
@@ -137,7 +138,7 @@ export function recordTokens(record,{tries}={}){
     `job_${word(record.jobStatus,WORDS.status)}`,
     `diag_${word(record.diagnostic,WORDS.diagnostic)}`,
     `spawn_${yn(record.spawned)}`,
-    `off_${num(record.offsetMs)}`,
+    `off_${num(record.late===true?null:record.offsetMs)}`,
     `leak_${list(record.leakItems,WORDS.leak)}`,
     `case_${word(record.label,WORDS.label)}`,
     `rr_${num(record.readinessRecords)}`,
@@ -177,13 +178,14 @@ const leakTokens=leaks=>[...['readrec','readfile','lock','unit','openlaunch','op
   'uncleanunit','dsleft','dsover'].map(name=>`${name}_${count(leaks,name)}`),
   `first_${word(leaks?.firstRecordFrom,['probe','job'])}`];
 
-function rateTokens(rate){
+// Early stops never have a started unit, so they are a share of all SIGTERM stops, not of the bound's number.
+function rateTokens(rate,counts){
   const tokens=[];
   for(const kind of ['term','cancel']){
     const {leaks=0,n=0}=rate?.[kind]??{};
     tokens.push(`${kind}_${num(leaks)}of${num(n)}`,`${kind}_ub_${pct(leaks?null:upperBoundZero(n))}`);
   }
-  tokens.push(`early_${num(rate?.early??0)}of${num(rate?.term?.n??0)}`,`nospawn_${num(rate?.nospawn??0)}`);
+  tokens.push(`early_${num(rate?.early??0)}of${num(counts?.term??0)}`,`nospawn_${num(rate?.nospawn??0)}`);
   return tokens;
 }
 
@@ -259,7 +261,7 @@ const VALUES={
     `step_${word(state.smoke?.step,WORDS.stepWord)}`],
   LS_COUNT:state=>countTokens(state.counts),
   LS_LEAK:state=>leakTokens(state.leaks),
-  LS_RATE:state=>rateTokens(state.rate),
+  LS_RATE:state=>rateTokens(state.rate,state.counts),
   LS_CASES:state=>caseTokens(state.cases),
   LS_PROOF:state=>proofTokens(state.proof),
   LS_OFFSET:state=>offsetTokens(state.offsets),
