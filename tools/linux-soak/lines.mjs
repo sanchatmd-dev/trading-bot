@@ -100,9 +100,25 @@ export function cleanFault(text,cap=900){
   return String(text).replace(/[^A-Za-z0-9_.,:/-]/g,'_').replace(/_+/g,'_').slice(0,cap)||'none';
 }
 
+const ERROR_LINE=/^(?:Uncaught )?[A-Za-z]*Error(?: \[[A-Z0-9_]+\])?(?::|$)/;
+const ERROR_FIELD=/^(?:code|phase|cause|filesystem_marker|syscall|constraint|detail): /;
+
+/**
+ * The lines at the end of a log that say why a process ended: the last error line, its fields and the place it
+ * came from. A log without an error gives its last three lines.
+ */
+export function tellingLines(text){
+  const lines=String(text).split('\n').map(line=>line.trim()).filter(Boolean);
+  const at=lines.findLastIndex(line=>ERROR_LINE.test(line));
+  if(at<0)return lines.slice(-3);
+  const rest=lines.slice(at+1),place=rest.find(line=>line.startsWith('at '));
+  return [lines[at],...rest.filter(line=>ERROR_FIELD.test(line)).slice(0,5),...(place?[place]:[])]
+    .map(line=>line.replace(/[\s,{]+$/,''));
+}
+
 function faultText(fault){
   if(!fault)return 'none';
-  const log=(fault.log??[]).slice(-3).map(line=>String(line).slice(0,150));
+  const log=(fault.log??[]).slice(0,7).map(line=>String(line).slice(0,150));
   return cleanFault([`step_${fault.step??'none'}`,fault.name??'none',fault.code??'none',
     String(fault.message??'').slice(0,300),...(log.length?['log',...log]:[])].join(','));
 }

@@ -17,7 +17,7 @@ import {asDay,controlVerdict,isBad,kindVerdict,leakLabel,MARGIN_FLOOR_MS,MINIMUM
 import {actAndStop,FAST_WAITS,fullCycle,shortCycle,startWorker,stopWorker,STRICT_WAITS} from './cycle.mjs';
 import {assertRunner,bounded,coded,daemonReload,diskOf,environmentText,healthPage,isExt4,must,readTree,resetFailed,
   run,sleep,stopUnits,unitText,userControllers,userUnitDir,writePrivate} from './host.mjs';
-import {caseGroup,render,SETS} from './lines.mjs';
+import {caseGroup,render,SETS,tellingLines} from './lines.mjs';
 import {benchRegistration,productUnits} from './observe.mjs';
 import {createWorld,databaseUrlFor,IO_BYTES_PER_SECOND,loadRelease,workerEnvironment,writeSettings}
   from './world.mjs';
@@ -129,7 +129,7 @@ function tailSync(file){
     const size=fsSync.statSync(file).size,length=Math.min(size,8192),buffer=Buffer.alloc(length);
     const handle=fsSync.openSync(file,'r');
     try{fsSync.readSync(handle,buffer,0,length,size-length);}finally{fsSync.closeSync(handle);}
-    return buffer.toString('utf8').split('\n').filter(line=>line.trim()).slice(-3);
+    return tellingLines(buffer.toString('utf8'));
   }catch{return [];}
 }
 

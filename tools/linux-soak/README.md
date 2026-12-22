@@ -54,7 +54,7 @@ Each job publishes its lines as notice annotations named `LINUX_SOAK <set> <KEY>
 | `LS_REG` | Time from spawn to registration (bench and cycles), and the smallest margin of the 3,000 ms window. |
 | `LS_FIRST` | All fields of the first leak. |
 | `LS_VERDICT` | Verdict and number of stops for SIGTERM (`term`) and for cancel, and `asday`. |
-| `LS_FAULT` | The first error: step, name, code, message and the last three lines of the worker log. |
+| `LS_FAULT` | The first error: step, name, code, message, and the last error in the worker log or its last three lines. |
 
 Only stops with a started unit count for the bound. SIGTERM stops and cancels have separate numbers and
 separate bounds; one does not speak for the other.

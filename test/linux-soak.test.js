@@ -6,7 +6,7 @@ import {readFileSync} from 'node:fs';
 import {asDay,caseLabel,controlVerdict,isEarlyStop,isNoRun,kindVerdict,leakItems,leakLabel,margin,percentile,
   smokeVerdict,storeSummary,upperBoundZero} from '../tools/linux-soak/classify.mjs';
 import {assertRunner,deviceNumber,diskOf,environmentText,parseShow,unitText} from '../tools/linux-soak/host.mjs';
-import {caseGroup,cleanFault,linePattern,PARTS,render,SETS,WORDS} from '../tools/linux-soak/lines.mjs';
+import {caseGroup,cleanFault,linePattern,PARTS,render,SETS,tellingLines,WORDS} from '../tools/linux-soak/lines.mjs';
 import {createSampler,parsePids,parseTerminal,parseUnitList,readyLines} from '../tools/linux-soak/observe.mjs';
 import {blankState,conclude,parseArgs,tally} from '../tools/linux-soak/soak.mjs';
 
@@ -312,6 +312,22 @@ test('linux soak: unit and environment files',()=>{
   assert.equal(environmentText({A:'1',B:'unix:path=/run/user/1/bus'}),'A=1\nB=unix:path=/run/user/1/bus\n');
   assert.throws(()=>environmentText({A:'two words'}),{code:'UNSAFE_UNIT_VALUE'});
   assert.deepEqual(parseShow('ActiveState=active\nResult=success\n'),{ActiveState:'active',Result:'success'});
+});
+
+test('linux soak: the lines of the log that say why the worker ended',()=>{
+  const uncaught=['Quant research storage lock at startup: NOT_NEEDED','file:///work/main.js:99','    throw error;','    ^',
+    '','Error: QUANT_IO_TELEMETRY_UNAVAILABLE','    at fail (file:///work/io.js:6:43)','    at main (file:///work/main.js:9:1) {',
+    "  code: 'QUANT_IO_TELEMETRY_UNAVAILABLE',",'  ioDiagnostic: {',"    phase: 'limits',","    cause: 'limits_mismatch'",'  }','}',
+    '','Node.js v24.22.3',''].join('\n');
+  assert.deepEqual(tellingLines(uncaught),['Error: QUANT_IO_TELEMETRY_UNAVAILABLE',"code: 'QUANT_IO_TELEMETRY_UNAVAILABLE'",
+    "phase: 'limits'","cause: 'limits_mismatch'",'at fail (file:///work/io.js:6:43)']);
+  assert.deepEqual(tellingLines('TypeError [ERR_INVALID_ARG_TYPE]: bad\n'),['TypeError [ERR_INVALID_ARG_TYPE]: bad']);
+  assert.deepEqual(tellingLines('one\n\ntwo\nthree\nfour\n'),['two','three','four']);
+  assert.deepEqual(tellingLines(''),[]);
+  const line=render('smoke',{...blankState(),fault:{step:'probe',name:'Error',code:'WORKER_ENDED',message:'ended',
+    log:tellingLines(uncaught)}}).at(-1);
+  assert.match(line,linePattern('LS_FAULT',900));
+  assert.match(line,/phase:_limits_,cause:_limits_mismatch_/);
 });
 
 test('linux soak: reading the log, the unit list and the cgroup files',()=>{
