@@ -13,6 +13,7 @@ test('Bridge dropdown binds up to eight unique numeric slots, preserves errors a
   w.URL.revokeObjectURL=()=>{};
   w.api=async(path,options)=>{
     requests.push({path,options});
+    if(path.endsWith('/deployments'))return {deployments:[]};
     if(path==='/api/bots')return {bots:[{id:'mine',label:'<img src=x onerror=alert(1)>'}]};
     if(path.endsWith('/inspect'))return {source_hash:analysis.source_hash,input_count:analysis.inputs.length,inputs:reviewFields(analysis)};
     if(path.endsWith('/analyze'))return {job_id:'fixture'};
@@ -55,6 +56,7 @@ async function mountWide(eligible,{source=wideSource,sourceHash,i18n=false}={}){
   w.URL.revokeObjectURL=()=>{};
   w.api=async(path,options)=>{
     requests.push({path,options});
+    if(path.endsWith('/deployments'))return {deployments:[]};
     if(path==='/api/bots')return {bots:[{id:'mine',label:'Mine'}]};
     if(path.endsWith('/inspect'))return {source_hash:analysis.source_hash,input_count:analysis.inputs.length,inputs:reviewFields(analysis)};
     if(path.endsWith('/analyze'))return {job_id:'analyze-job'};

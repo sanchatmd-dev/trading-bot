@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import {JSDOM} from 'jsdom';
 import {inspectSource} from '../src/pine-bridge/source.js';
 import {reviewFields} from '../src/pine-bridge/input-review.js';
+import {DEPLOYMENT_LIST_LIMIT} from '../src/postgres/pine-bridge-deployments.js';
 
 // P1-UX1: the guided Build Pine Bridge panel. The API is a stub; the real scripts, markup, i18n and styles run in JSDOM.
 const publicFile=name=>fs.readFileSync(new URL('../public/'+name,import.meta.url),'utf8');
@@ -79,7 +80,7 @@ function setup({language,reduced=false,coarse=false,storage,seen,overrides,bots,
 
 test('index.html loads the guided panel assets with their cache tokens, kit before panel',()=>{
   const html=publicFile('index.html');
-  for(const part of ['/styles-v2.css?v=pa1','/i18n.js?v=qr3i3q4','/bridge-wizard.js?v=ux1a','/pine-bridge.js?v=s4b1','/journey.js?v=jd2'])assert.ok(html.includes(part),part);
+  for(const part of ['/styles-v2.css?v=pa1','/i18n.js?v=pbai1','/bridge-wizard.js?v=ux1a','/pine-bridge.js?v=pbai1','/journey.js?v=jd2'])assert.ok(html.includes(part),part);
   // The Paper activation change touched these four files, so none may keep the token of the release before it.
   assert.doesNotMatch(html,/(styles-v2\.css|i18n\.js|pine-bridge\.js|journey\.js)\?v=(nw1|rj1|qr1a)["']/,'the activation change gave the files it touched a new cache version');
   const order=['/i18n.js?v=','/app.js?v=','/bridge-wizard.js?v=','/pine-bridge.js?v=','/readiness.js?v=','/journey.js?v='].map(part=>html.indexOf(part));
@@ -254,11 +255,13 @@ test('the fields unlock in the real fill order with the right focus, hints and c
     assert.equal(el('pbAnalyzeButton').classList.contains('pbw-pulse'),true,'the next primary button pulses');
     assert.equal(p.coach().previousElementSibling,el('pbAnalyzeButton'));assert.equal(p.coach().textContent.startsWith("Next: click Analyze. It makes one AI call and counts toward your plan's limited quota."),true);assert.ok(!/USD/.test(p.coach().textContent));
     // Step 4: a live job shows an indeterminate bar, the plain phase, elapsed seconds and Cancel; then the Generate form opens.
+    // The clock of the page stands still, so the elapsed time does not depend on the speed of the machine.
+    let clock=p.w.Date.now();p.w.Date.now=()=>clock;
     p.submit(el('pbAnalyze'));await p.until(()=>!el('pbwProgress').hidden,'progress');
     assert.equal(el('pbCancel').hidden,false);assert.equal(el('pbwProgress').querySelector('.pbw-bar').getAttribute('aria-hidden'),'true');
     assert.equal(el('pbwPhase').textContent,'Submitting…');
-    const later=p.w.Date.now()+7000;p.w.Date.now=()=>later;p.intervals.at(-1)();
-    assert.match(el('pbwElapsed').textContent,/^[67] s elapsed$/);
+    clock+=7000;p.intervals.at(-1)();
+    assert.equal(el('pbwElapsed').textContent,'7 s elapsed');
     release();await p.until(()=>el('pbwPhase').textContent==='The AI is reading your indicator','phase');
     assert.match(el('pbStatus').textContent,/^RUNNING/);
     await p.until(()=>p.states()[4]==='current','analysis done');
@@ -647,6 +650,267 @@ test('a code or input type that equals an inherited object key (constructor) get
   }finally{p.close();}
 });
 
+// The READY warning above the Analyze button (step 4).
+const READY_LIST='/api/quant/pine-bridge/deployments',ANALYZE='/api/quant/pine-bridge/analyze';
+const TEXT_A='This Bot has a READY Bridge. Analyze makes it exit only: open positions can still close, but the Bot takes no new BUY until a draft is activated.';
+const TEXT_B='The state of the Bridge of this Bot is not known. If it has a READY Bridge, Analyze makes it exit only: the Bot takes no new BUY until a draft is activated.';
+const TEXT_TICK='I understand that this Bot takes no new BUY after Analyze until I activate a draft.';
+const TEXT_C='Tick the box about the READY Bridge first.';
+const deployment=(state,digit='1')=>({deployment_id:digit.repeat(8)+'-'+digit.repeat(4)+'-'+digit.repeat(4)+'-'+digit.repeat(4)+'-'+digit.repeat(12),state,source_name:'Fixture',source_version:1,created_at:0});
+const listOf=(...rows)=>({bot_id:'bot-1',deployments:rows});
+const deferred=()=>{let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});return {promise,resolve,reject};};
+const settle=()=>new Promise(resolve=>setTimeout(resolve,20));
+// A list whose content the test changes between reads.
+function listServer(rows=[]){
+  const server={rows,fail:false};
+  server.answer=async()=>{if(server.fail)throw apiError('LIST_DOWN','List down');return listOf(...server.rows);};
+  return server;
+}
+const impactOf=p=>({hidden:p.el('pbAnalyzeImpact').hidden,text:p.el('pbAnalyzeImpactText').textContent,ticked:p.el('pbAnalyzeImpactOk').checked,disabled:p.el('pbAnalyzeButton').disabled});
+const analyzePosts=p=>p.counts[ANALYZE]||0;
+const change=(p,node)=>node.dispatchEvent(new p.w.Event('change',{bubbles:true}));
+// Reaches step 4 and waits until the first list read has its answer, so the state under test is settled.
+async function atAnalyze(p){
+  await p.advance(4);
+  await p.until(()=>p.el('pbDeployStatus').textContent!=='Loading…','first list read');
+}
+
+test('Analyze impact, state none: no warning block and the button works as before; the block sits directly above the button',async()=>{
+  const server=listServer([deployment('DRAFT'),deployment('EXIT_ONLY','2')]),p=setup({overrides:{[READY_LIST]:server.answer}});
+  try{
+    await atAnalyze(p);
+    assert.equal(p.el('pbAnalyzeImpact').hidden,true);assert.equal(p.el('pbAnalyzeButton').disabled,false);
+    assert.equal(p.el('pbAnalyzeImpact').nextElementSibling,p.el('pbAnalyzeButton'));
+    assert.equal(p.el('pbAnalyzeImpactText').className,'pbw-warn');assert.equal(p.el('pbAnalyzeImpactText').getAttribute('role'),'note');
+    assert.equal(p.el('pbAnalyzeImpactOk').type,'checkbox');assert.equal(p.el('pbAnalyzeImpactOk').closest('label').className,'pbw-confirm');
+    p.submit(p.el('pbAnalyze'));await p.until(()=>p.states()[4]==='current','analyzed');
+    assert.equal(analyzePosts(p),1);
+    assert.deepEqual(p.errors,[]);
+  }finally{p.close();}
+});
+
+test('Analyze impact, state ready: text A is shown and the button needs both ticks',async()=>{
+  const server=listServer([deployment('READY')]),p=setup({overrides:{[READY_LIST]:server.answer}});
+  try{
+    await atAnalyze(p);
+    assert.deepEqual(impactOf(p),{hidden:false,text:TEXT_A,ticked:false,disabled:true});
+    assert.equal(p.el('pbAnalyzeImpactOk').closest('label').querySelector('span').textContent,TEXT_TICK);
+    p.el('pbAnalyzeImpactOk').click();assert.equal(p.el('pbAnalyzeButton').disabled,false);
+    // The tick about the inputs is still needed.
+    p.el('pbInputsConfirmed').click();assert.equal(p.el('pbAnalyzeButton').disabled,true);
+    p.el('pbInputsConfirmed').click();assert.equal(p.el('pbAnalyzeButton').disabled,false);
+    p.el('pbAnalyzeImpactOk').click();assert.equal(p.el('pbAnalyzeButton').disabled,true);
+    // A ticked owner sends the request after the list was read once more.
+    p.el('pbAnalyzeImpactOk').click();p.submit(p.el('pbAnalyze'));
+    assert.equal(p.el('pbAnalyzeButton').disabled,true,'no second click while the list is read');
+    assert.equal(analyzePosts(p),0,'the list is read before the POST');
+    await p.until(()=>p.states()[4]==='current','analyzed');
+    assert.equal(analyzePosts(p),1);
+    assert.deepEqual(p.errors,[]);
+  }finally{p.close();}
+});
+
+test('Analyze impact, state unknown: text B and a needed tick while the list loads and after a failed read',async()=>{
+  const wait=deferred(),loading=setup({overrides:{[READY_LIST]:()=>wait.promise}});
+  try{
+    await loading.advance(4);
+    assert.deepEqual(impactOf(loading),{hidden:false,text:TEXT_B,ticked:false,disabled:true});
+    wait.resolve(listOf());await loading.until(()=>loading.el('pbAnalyzeImpact').hidden,'list arrived');
+    assert.equal(loading.el('pbAnalyzeButton').disabled,false);
+  }finally{loading.close();}
+  const server=listServer(),p=setup({overrides:{[READY_LIST]:server.answer}});
+  server.fail=true;
+  try{
+    await atAnalyze(p);
+    assert.deepEqual(impactOf(p),{hidden:false,text:TEXT_B,ticked:false,disabled:true});
+    p.el('pbAnalyzeImpactOk').click();assert.equal(p.el('pbAnalyzeButton').disabled,false);
+    // The second read fails too: the state is the same, the tick stays and the request is sent.
+    p.submit(p.el('pbAnalyze'));await p.until(()=>analyzePosts(p)===1,'sent with the tick');
+    assert.deepEqual(p.errors,[]);
+  }finally{p.close();}
+});
+
+test('Analyze impact: a full list without a READY item counts as unknown, because the server sends the newest rows only',async()=>{
+  const drafts=count=>Array.from({length:count},(_,i)=>({...deployment('DRAFT'),deployment_id:'00000000-0000-4000-8000-'+String(i).padStart(12,'0')}));
+  const server=listServer(drafts(DEPLOYMENT_LIST_LIMIT)),p=setup({overrides:{[READY_LIST]:server.answer}});
+  try{
+    await atAnalyze(p);
+    assert.deepEqual(impactOf(p),{hidden:false,text:TEXT_B,ticked:false,disabled:true});
+    p.submit(p.el('pbAnalyze'));await p.until(()=>p.el('pbStatus').textContent===TEXT_C,'refused');
+    assert.equal(analyzePosts(p),0);
+    // One row less is the complete list of the Bot.
+    server.rows=drafts(DEPLOYMENT_LIST_LIMIT-1);p.el('pbDeployRefresh').click();
+    await p.until(()=>p.el('pbAnalyzeImpact').hidden,'complete list');
+    assert.equal(p.el('pbAnalyzeButton').disabled,false);
+    // The number of rows in the answer counts, also when the page leaves out an invalid row.
+    server.rows=[...drafts(DEPLOYMENT_LIST_LIMIT-1),null];p.el('pbDeployRefresh').click();
+    await p.until(()=>p.el('pbDeployStatus').textContent!=='Loading…','full list with an invalid row');
+    assert.deepEqual(impactOf(p),{hidden:false,text:TEXT_B,ticked:false,disabled:true});
+    // A READY item inside a full list is named as such.
+    server.rows=[deployment('READY'),...drafts(DEPLOYMENT_LIST_LIMIT-1)];p.el('pbDeployRefresh').click();
+    await p.until(()=>!p.el('pbAnalyzeImpact').hidden&&p.el('pbAnalyzeImpactText').textContent===TEXT_A,'READY in a full list');
+    assert.deepEqual(p.errors,[]);
+  }finally{p.close();}
+});
+
+test('Analyze impact: the tick is cleared by a Bot, source, inspection or input change, by logout and when the READY item changes',async()=>{
+  const server=listServer([deployment('READY')]),p=setup({bots:[{id:'bot-1',label:'First'},{id:'bot-2',label:'Second'}],overrides:{[READY_LIST]:server.answer}});
+  try{
+    const {el}=p,tick=el('pbAnalyzeImpactOk');
+    const chooseBot=async id=>{el('pbBot').value=id;change(p,el('pbBot'));await p.until(()=>el('pbDeployStatus').textContent!=='Loading…','list of '+id);};
+    const reach=async()=>{
+      p.type(el('pbSource'),SOURCE);el('pbInspect').click();await p.until(()=>p.states()[2]==='current','inspected');
+      for(const field of el('pbInputFields').querySelectorAll('[data-manual-required]'))field.value='close';
+      el('pbInputsConfirmed').click();tick.click();assert.equal(tick.checked,true);assert.equal(el('pbAnalyzeButton').disabled,false);
+    };
+    const cleared=why=>{assert.equal(tick.checked,false,why);assert.equal(el('pbAnalyzeButton').disabled,true,why);};
+    await p.openPanel();await chooseBot('bot-1');
+    await reach();await chooseBot('bot-2');cleared('Bot change');
+    await chooseBot('bot-1');await reach();p.type(el('pbSource'),SOURCE+'\n// edited');cleared('source change');
+    await reach();el('pbInspect').click();cleared('new inspection');await p.until(()=>p.states()[2]==='current','inspected again');
+    await reach();const first=el('pbInputFields').querySelector('[data-input-type="int"]');first.value='20';first.dispatchEvent(new p.w.Event('input',{bubbles:true}));cleared('input change');
+    // The same READY item read again after a loading state, then another one.
+    await reach();server.rows=[deployment('READY','2')];el('pbDeployRefresh').click();
+    await p.until(()=>el('pbDeployStatus').textContent!=='Loading…','refreshed');cleared('another READY item');
+    assert.equal(el('pbAnalyzeImpactText').textContent,TEXT_A);
+    tick.click();server.rows=[];el('pbDeployRefresh').click();await p.until(()=>el('pbAnalyzeImpact').hidden,'no READY item');
+    assert.equal(tick.checked,false,'state change');
+    server.rows=[deployment('READY','2')];el('pbDeployRefresh').click();await p.until(()=>!el('pbAnalyzeImpact').hidden&&el('pbAnalyzeImpactText').textContent===TEXT_A,'READY again');
+    tick.click();el('logout').click();assert.equal(tick.checked,false,'logout');assert.equal(el('pbAnalyzeButton').disabled,true);
+    assert.deepEqual(p.errors,[]);
+  }finally{p.close();}
+});
+
+test('Analyze impact: an accepted request clears the tick and reads the list again, so the list shows Exit only',async()=>{
+  const server=listServer([deployment('READY')]),release=deferred();
+  const p=setup({overrides:{[READY_LIST]:server.answer,[ANALYZE]:async()=>{server.rows=[deployment('EXIT_ONLY')];return {job_id:'job-analyze'};},
+    '/api/quant/pine-bridge/jobs/job-analyze':async()=>{await release.promise;return analyzed();}}});
+  try{
+    await atAnalyze(p);
+    p.el('pbAnalyzeImpactOk').click();p.submit(p.el('pbAnalyze'));
+    await p.until(()=>p.el('pbDeployList').textContent.includes('Exit only'),'list reloaded while the job runs');
+    assert.equal(p.el('pbAnalyzeImpactOk').checked,false);assert.equal(p.el('pbAnalyzeImpact').hidden,true);
+    assert.equal(p.el('pbAnalyzeButton').disabled,true,'the job is still running');
+    release.resolve();await p.until(()=>p.states()[4]==='current','analyzed');
+    assert.equal(p.counts[READY_LIST],3,'load, check before the POST, reload after it');
+    assert.deepEqual(p.errors,[]);
+  }finally{p.close();}
+});
+
+test('Analyze impact: a READY Bridge that appears before the POST stops it with text C, also by keyboard submit',async()=>{
+  const server=listServer(),p=setup({overrides:{[READY_LIST]:server.answer}});
+  try{
+    await atAnalyze(p);
+    assert.equal(p.el('pbAnalyzeImpact').hidden,true);assert.equal(p.el('pbAnalyzeButton').disabled,false);
+    // Another tab activates a draft. The page still shows the old list.
+    server.rows=[deployment('READY')];
+    p.submit(p.el('pbAnalyze'));await p.until(()=>p.el('pbStatus').textContent===TEXT_C,'stopped');
+    assert.equal(analyzePosts(p),0);
+    assert.deepEqual(impactOf(p),{hidden:false,text:TEXT_A,ticked:false,disabled:true});
+    assert.equal(p.el('pbwProgress').hidden,true);assert.equal(p.el('pbInputsConfirmed').checked,true);
+    // A submit that does not come from the button, as from the keyboard, meets the same guard.
+    p.el('pbAnalyze').dispatchEvent(new p.w.Event('submit',{bubbles:true,cancelable:true}));await settle();
+    assert.equal(analyzePosts(p),0);assert.equal(p.el('pbStatus').textContent,TEXT_C);assert.equal(p.counts[READY_LIST],3);
+    p.el('pbAnalyzeImpactOk').click();p.submit(p.el('pbAnalyze'));await p.until(()=>p.states()[4]==='current','analyzed');
+    assert.equal(analyzePosts(p),1);
+    assert.deepEqual(p.errors,[]);
+  }finally{p.close();}
+});
+
+test('Analyze impact: a failed read before the POST counts as unknown and needs the tick',async()=>{
+  for(const rows of [[],[deployment('READY')]]){
+    const server=listServer(rows),p=setup({overrides:{[READY_LIST]:server.answer}});
+    try{
+      await atAnalyze(p);
+      if(rows.length)p.el('pbAnalyzeImpactOk').click();
+      server.fail=true;
+      p.submit(p.el('pbAnalyze'));await p.until(()=>p.el('pbStatus').textContent===TEXT_C,'stopped');
+      assert.equal(analyzePosts(p),0);
+      assert.deepEqual(impactOf(p),{hidden:false,text:TEXT_B,ticked:false,disabled:true});
+      p.el('pbAnalyzeImpactOk').click();p.submit(p.el('pbAnalyze'));await p.until(()=>analyzePosts(p)===1,'sent after the tick');
+      assert.deepEqual(p.errors,[]);
+    }finally{p.close();}
+  }
+});
+
+test('Analyze impact: a stale list answer of another Bot changes nothing and never enables the button',async()=>{
+  const waits=[deferred(),deferred(),deferred()];
+  const p=setup({bots:[{id:'bot-1',label:'First'},{id:'bot-2',label:'Second'}],overrides:{[READY_LIST]:(options,n)=>waits[n-1].promise}});
+  try{
+    const {el}=p,chooseBot=id=>{el('pbBot').value=id;change(p,el('pbBot'));};
+    const confirm=async()=>{
+      p.type(el('pbSource'),SOURCE);el('pbInspect').click();await p.until(()=>p.states()[2]==='current','inspected');
+      for(const field of el('pbInputFields').querySelectorAll('[data-manual-required]'))field.value='close';
+      el('pbInputsConfirmed').click();
+    };
+    await p.openPanel();chooseBot('bot-1');chooseBot('bot-2');await confirm();
+    // The answer of bot-1 (no READY item) arrives while the list of bot-2 still loads.
+    waits[0].resolve(listOf());await settle();
+    assert.deepEqual(impactOf(p),{hidden:false,text:TEXT_B,ticked:false,disabled:true});
+    waits[1].resolve(listOf(deployment('READY')));await p.until(()=>el('pbAnalyzeImpactText').textContent===TEXT_A,'list of bot-2');
+    // The check before the POST is still open when the owner changes the Bot: nothing is sent.
+    el('pbAnalyzeImpactOk').click();p.submit(el('pbAnalyze'));
+    chooseBot('');waits[2].resolve(listOf());await settle();
+    assert.equal(analyzePosts(p),0);assert.equal(el('pbAnalyzeButton').disabled,true);assert.equal(el('pbAnalyzeImpactOk').checked,false);
+    assert.deepEqual(p.errors,[]);
+  }finally{p.close();}
+});
+
+test('Analyze impact: an input edited while the list is read before the POST sends nothing',async()=>{
+  const wait=deferred(),p=setup({overrides:{[READY_LIST]:(options,n)=>n===2?wait.promise:listOf()}});
+  try{
+    await atAnalyze(p);
+    p.submit(p.el('pbAnalyze'));
+    const first=p.el('pbInputFields').querySelector('[data-input-type="int"]');first.value='20';first.dispatchEvent(new p.w.Event('input',{bubbles:true}));
+    wait.resolve(listOf());await settle();
+    assert.equal(analyzePosts(p),0);assert.equal(p.el('pbAnalyzeButton').disabled,true);
+    assert.deepEqual(p.errors,[]);
+  }finally{p.close();}
+});
+
+test('Analyze impact: Try again that starts a new job meets the guard; resuming the same job does not',async()=>{
+  const server=listServer();
+  const failed=setup({overrides:{[READY_LIST]:server.answer,'/api/quant/pine-bridge/jobs/job-analyze':async(options,n)=>n===1?{job_status:'FAILED',job_id:'job-analyze',diagnostic:'INVALID_AI_OUTPUT'}:analyzed()}});
+  try{
+    await atAnalyze(failed);
+    failed.submit(failed.el('pbAnalyze'));await failed.until(()=>!failed.el('pbwFail').hidden,'failure card');
+    server.rows=[deployment('READY')];
+    failed.el('pbwRetry').click();await failed.until(()=>failed.el('pbStatus').textContent===TEXT_C,'stopped');
+    assert.equal(analyzePosts(failed),1);
+    assert.equal(failed.el('pbwFail').hidden,false,'nothing was sent, so the failure card and its button stay');
+    failed.el('pbAnalyzeImpactOk').click();failed.submit(failed.el('pbAnalyze'));await failed.until(()=>failed.states()[4]==='current','second job');
+    const keys=failed.calls.filter(call=>call.path===ANALYZE).map(call=>call.options.headers['Idempotency-Key']);
+    assert.equal(keys.length,2);assert.notEqual(keys[0],keys[1]);
+  }finally{failed.close();}
+  server.rows=[];
+  const resumed=setup({overrides:{[READY_LIST]:server.answer,'/api/quant/pine-bridge/jobs/job-analyze':async(options,n)=>{if(n===1)throw new TypeError('Failed to fetch');return analyzed();}}});
+  try{
+    await atAnalyze(resumed);
+    resumed.submit(resumed.el('pbAnalyze'));await resumed.until(()=>!resumed.el('pbwFail').hidden,'status failure');
+    server.fail=true;
+    resumed.el('pbwRetry').click();await resumed.until(()=>resumed.states()[4]==='current','resumed without a tick');
+    const keys=resumed.calls.filter(call=>call.path===ANALYZE).map(call=>call.options.headers['Idempotency-Key']);
+    assert.equal(keys.length,2);assert.equal(keys[0],keys[1],'the same request keeps its key');
+    assert.deepEqual(resumed.errors,[]);
+  }finally{resumed.close();}
+});
+
+test('Analyze impact: the warning, the tick and the refusal have their Thai texts',async()=>{
+  const server=listServer([deployment('READY')]),p=setup({language:'th',overrides:{[READY_LIST]:server.answer}});
+  try{
+    await p.advance(4);await p.until(()=>p.el('pbAnalyzeImpactText').textContent===p.w.translate(TEXT_A),'ready');
+    assert.equal(p.el('pbAnalyzeImpactText').textContent,'Bot นี้มี Bridge ที่พร้อมใช้งานอยู่ การวิเคราะห์จะทำให้ Bridge นั้นเหลือแค่ปิดสถานะ: สถานะที่เปิดอยู่ยังปิดได้ แต่ Bot จะไม่รับ BUY ใหม่จนกว่าจะเปิดใช้งานฉบับร่าง');
+    assert.equal(p.el('pbAnalyzeImpactOk').closest('label').querySelector('span').textContent,'ฉันเข้าใจว่าหลังการวิเคราะห์ Bot นี้จะไม่รับ BUY ใหม่จนกว่าฉันจะเปิดใช้งานฉบับร่าง');
+    p.submit(p.el('pbAnalyze'));await p.until(()=>p.el('pbStatus').textContent==='ติ๊กช่องเรื่อง Bridge ที่พร้อมใช้งานก่อน','refused in Thai');
+    server.fail=true;p.el('pbDeployRefresh').click();
+    await p.until(()=>p.el('pbDeployStatus').textContent.includes('LIST_DOWN'),'failed read shown');
+    await p.until(()=>p.el('pbAnalyzeImpactText').textContent==='ยังไม่ทราบสถานะ Bridge ของ Bot นี้ ถ้ามี Bridge ที่พร้อมใช้งาน การวิเคราะห์จะทำให้เหลือแค่ปิดสถานะ และ Bot จะไม่รับ BUY ใหม่จนกว่าจะเปิดใช้งานฉบับร่าง','unknown in Thai');
+    const language=p.el('language');language.value='en';language.dispatchEvent(new p.w.Event('change'));
+    assert.equal(p.el('pbAnalyzeImpactText').textContent,TEXT_B);
+    assert.deepEqual(p.errors,[]);
+  }finally{p.close();}
+});
+
 test('the drafts list is read when the Bots load and again after Generate, so the new draft can be activated; the six steps do not depend on it',async()=>{
   const LIST='/api/quant/pine-bridge/deployments',failing=setup({overrides:{[LIST]:async()=>{throw apiError('PINE_BRIDGE_DISABLED','Disabled');}}});
   try{
@@ -657,11 +921,14 @@ test('the drafts list is read when the Bots load and again after Generate, so th
   const p=setup();
   try{
     const reads=()=>p.calls.filter(call=>call.path===LIST);
-    await p.advance(5);
+    await p.advance(4);
     await p.until(()=>reads().length===1,'read once the Bots loaded');
     assert.equal(reads()[0].options.botId,'bot-1');
+    // Analyze reads the list once before its POST and once after the server accepted it.
+    p.submit(p.el('pbAnalyze'));await p.until(()=>p.states()[4]==='current','analyzed');
+    await p.until(()=>reads().length===3,'read before and after Analyze');
     p.submit(p.el('pbGenerate'));await p.until(()=>p.states()[5]==='current','generated');
-    await p.until(()=>reads().length===2,'read again after Generate');
+    await p.until(()=>reads().length===4,'read again after Generate');
     assert.equal(p.calls.filter(call=>call.options?.method==='POST'&&/activate$/.test(call.path)).length,0,'generating never activates');
     assert.deepEqual(p.errors,[]);
   }finally{p.close();}

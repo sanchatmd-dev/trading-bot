@@ -30,6 +30,7 @@
       <h4 class="pbw-sub" data-ui-label="Review every Pine input"></h4><div id="pbInputFields"></div>
       <label class="pbw-confirm"><input id="pbInputsConfirmed" type="checkbox"><span data-ui-label="I checked every value against the TradingView indicator settings for this source and Bot."></span></label></section>`)}
     ${step(4,'Analyze with AI','The AI reads the indicator and proposes the BUY and EXIT signals.',`${note('Analyze sends the authorized source to the configured AI provider.')}${note(COST)}
+      <div id="pbAnalyzeImpact" hidden><p id="pbAnalyzeImpactText" class="pbw-warn" role="note"></p><label class="pbw-confirm"><input id="pbAnalyzeImpactOk" type="checkbox"><span data-ui-label="I understand that this Bot takes no new BUY after Analyze until I activate a draft."></span></label></div>
       <button id="pbAnalyzeButton" class="primary" type="submit" disabled data-ui-label="Analyze indicator with AI"></button>`)}
     </form>
     ${step(5,'Configure Bridge and Generate','Set the Bridge values, check Risk settings, then generate the Pine draft and setup guide.',`<form id="pbGenerate" class="pbw-form" hidden>
@@ -114,7 +115,7 @@
   for(const text of WARNINGS){const item=document.createElement('li');item.dataset.uiLabel=text;item.textContent=T(text);el('pbwWarnings').append(item);}
   const wizard=window.PbWizard?window.PbWizard.create(panel):null;
   const state={source:null,inspection:null,inspectedSource:null,inspectedBot:null,job:null,timer:null,busy:false,requests:new Map(),urls:[],bot:null,epoch:0,
-    draft:null,pending:'',editing:null,frontier:1,lastOpen:0,loading:false,ready:false,op:'',fingerprint:'',failed:new Set(),started:0,clock:null};
+    draft:null,pending:'',editing:null,frontier:1,lastOpen:0,loading:false,ready:false,op:'',fingerprint:'',failed:new Set(),accepted:new Set(),checking:false,started:0,clock:null};
   const status=text=>{el('pbStatus').textContent=text;};
   const option=(value,label)=>{const node=document.createElement('option');node.value=value;node.textContent=label;return node;};
   const tickClock=()=>{el('pbwElapsed').textContent=tpl('{seconds} s elapsed',{seconds:Math.max(0,Math.floor((Date.now()-state.started)/1000))});};
@@ -125,8 +126,8 @@
     el('pbwFailCode').textContent=code;el('pbwFailWhy').textContent=explain(code,jobStatus,detail);el('pbwFail').hidden=false;
   }
   const setBusy=value=>{
-    state.busy=value;el('pbAnalyzeButton').disabled=value||!el('pbInputsConfirmed').checked;el('pbInspect').disabled=value;el('pbGenerateButton').disabled=value;
-    el('pbBot').disabled=value;el('pbSource').disabled=value;el('pbName').disabled=value;el('pbInputsConfirmed').disabled=value;
+    state.busy=value;syncAnalyze();el('pbInspect').disabled=value;el('pbGenerateButton').disabled=value;
+    el('pbBot').disabled=value;el('pbSource').disabled=value;el('pbName').disabled=value;el('pbInputsConfirmed').disabled=value;el('pbAnalyzeImpactOk').disabled=value;
     for(const input of el('pbInputFields').querySelectorAll('input,select'))input.disabled=value;
     el('pbCancel').hidden=!value;el('pbwProgress').hidden=!value;
     clearInterval(state.clock);state.clock=null;
@@ -203,11 +204,11 @@
   const RELOCK='Changes require a new review. Later steps are locked again.',STALE='Settings changed. Generate again to refresh the draft.';
   function invalidateInspection(notify){
     state.inspection=null;state.inspectedSource=null;state.inspectedBot=null;state.source=null;state.draft=null;el('pbInputsConfirmed').checked=false;el('pbInputReview').hidden=true;el('pbInputFields').replaceChildren();
-    el('pbGenerate').hidden=true;el('pbDownloads').replaceChildren();el('pbAnalyzeButton').disabled=true;hideFailure();setReport('');
+    el('pbGenerate').hidden=true;el('pbDownloads').replaceChildren();resetImpactTick();hideFailure();setReport('');
     sync(notify?{notify:RELOCK}:{});
   }
   function clearPrivateState(){
-    state.epoch++;clearTimeout(state.timer);state.editing=null;state.loading=false;state.fingerprint='';state.failed.clear();wizard?.hideCoach();clearNotice();
+    state.epoch++;clearTimeout(state.timer);state.editing=null;state.loading=false;state.fingerprint='';state.failed.clear();state.accepted.clear();state.checking=false;wizard?.hideCoach();clearNotice();
     invalidateInspection();state.job=null;state.bot=null;state.requests.clear();state.urls.forEach(URL.revokeObjectURL);state.urls=[];
     el('pbSource').value='';el('pbStrategyHint').hidden=true;el('pbBot').replaceChildren();setReport('');setBusy(false);status('');
     resetDeployments();
@@ -217,9 +218,10 @@
   el('pbSource').addEventListener('input',()=>{el('pbStrategyHint').hidden=!hasStrategy(el('pbSource').value);invalidateInspection(true);});
   el('pbName').addEventListener('input',()=>sync());
   el('pbBot').addEventListener('change',()=>invalidateInspection(true));
-  el('pbInputsConfirmed').addEventListener('change',()=>{el('pbAnalyzeButton').disabled=state.busy||!el('pbInputsConfirmed').checked;sync();});
+  el('pbInputsConfirmed').addEventListener('change',()=>{syncAnalyze();sync();});
+  el('pbAnalyzeImpactOk').addEventListener('change',()=>syncAnalyze());
   function inputEdited(){
-    state.source=null;state.draft=null;el('pbGenerate').hidden=true;el('pbDownloads').replaceChildren();el('pbInputsConfirmed').checked=false;el('pbAnalyzeButton').disabled=true;hideFailure();setReport('');
+    state.source=null;state.draft=null;el('pbGenerate').hidden=true;el('pbDownloads').replaceChildren();el('pbInputsConfirmed').checked=false;resetImpactTick();hideFailure();setReport('');
     sync({notify:RELOCK});
   }
   el('pbInputFields').addEventListener('input',inputEdited);
@@ -261,7 +263,7 @@
     }
     el('pbInputReviewStatus').textContent=tpl('{count} inputs · source SHA-256 {hash}. Defaults below are suggestions; verify all values in TradingView before AI analysis.',{count:inspection.input_count,hash:inspection.source_hash});
     el('pbSptCustom').hidden=inspection.source_hash!==sptHash;
-    el('pbInputReview').hidden=false;el('pbInputsConfirmed').checked=false;el('pbAnalyzeButton').disabled=true;
+    el('pbInputReview').hidden=false;el('pbInputsConfirmed').checked=false;resetImpactTick();
     sync();
   }
   el('pbSptCustom').addEventListener('click',()=>{
@@ -326,9 +328,17 @@
   // Rows, messages and error texts are set with textContent only; API data never becomes markup.
   const DEPLOY_STATE={DRAFT:'Draft',READY:'Ready',EXIT_ONLY:'Exit only',REVOKED:'Revoked'};
   const DEPLOY_ID=/^[a-f0-9-]{36}$/;
+  // The server answers with the newest 20 rows only (DEPLOYMENT_LIST_LIMIT), so a full list can hide an older READY Bridge.
+  const DEPLOY_LIST_FULL=20;
   const CHANGED='Risk settings, capital or the Pine source changed after this draft was generated. Generate a new draft and activate that one.';
   const BAD_EVIDENCE='The recorded evidence for this draft is failed or incomplete. Ask your administrator to review it.';
   const NOT_ACTIVATED='The deployment was not activated. Refresh the list to see its current state.';
+  // Analyze makes a READY Bridge of the Bot exit only, so the owner is warned and ticks a box before the click.
+  const IMPACT={
+    ready:'This Bot has a READY Bridge. Analyze makes it exit only: open positions can still close, but the Bot takes no new BUY until a draft is activated.',
+    unknown:'The state of the Bridge of this Bot is not known. If it has a READY Bridge, Analyze makes it exit only: the Bot takes no new BUY until a draft is activated.'
+  };
+  const TICK_FIRST='Tick the box about the READY Bridge first.';
   // Plain explanations for the codes that activating can end with. Any other code gets the generic text and the server text.
   const ACTIVATE_WHY={
     NOT_FOUND:'This deployment was not found for this Bot. Refresh the list.',
@@ -344,7 +354,7 @@
   // The alert reminder names the path of the Bridge webhook only. The webhook secret stays in Account and License.
   const AFTER='After activation, in TradingView, point the alert of this script to the Bridge webhook URL: {url} followed by the webhook secret of this Bot (Account and License → Current webhook, the part after /webhooks/tradingview/). Do not use the capture URL.';
   const NEXT='Next, in TradingView, point the alert of this script to the Bridge webhook URL: {url} followed by the webhook secret of this Bot (Account and License → Current webhook, the part after /webhooks/tradingview/). Do not use the capture URL.';
-  const dep={items:null,loading:false,failure:'',bot:'',token:0,pending:null,activating:false,result:null};
+  const dep={items:null,loading:false,failure:'',bot:'',token:0,pending:null,activating:false,result:null,impact:''};
   const dialog=el('pbActivateDialog');
   const openDialog=()=>{if(dialog.open)return;if(typeof dialog.showModal==='function')dialog.showModal();else dialog.setAttribute('open','');};
   const closeDialog=()=>{if(!dialog.open)return;if(typeof dialog.close==='function')dialog.close();else dialog.removeAttribute('open');};
@@ -375,7 +385,28 @@
     el('pbDeployStatus').textContent=!dep.bot?T('Select a Bot to see its drafts and deployments.'):dep.loading?T('Loading…'):dep.failure?tpl('The list could not be loaded. Use Refresh list to try again. Code: {code}',{code:dep.failure}):dep.items&&!dep.items.length?T('No drafts or deployments for this Bot yet. Generate a draft in the steps above.'):'';
     el('pbDeployList').replaceChildren(...(dep.items??[]).map(deployRow));
     el('pbDeployRefresh').disabled=!dep.bot||dep.loading||dep.activating;
+    syncAnalyze();
   }
+  // What Analyze would do to the Bridge of the selected Bot. Only a loaded and complete list of exactly this Bot can say "none".
+  function bridgeImpact(){
+    const bot=el('pbBot').value;
+    if(!bot||bot!==dep.bot||dep.loading||!dep.items)return {state:'unknown',key:'unknown'};
+    const ready=dep.items.filter(item=>item.state==='READY').map(item=>item.deployment_id);
+    if(ready.length)return {state:'ready',key:'ready '+ready.join(' ')};
+    return dep.full?{state:'unknown',key:'unknown'}:{state:'none',key:'none'};
+  }
+  // The only place that enables or disables Analyze. It returns true while a needed tick is missing.
+  function syncAnalyze(){
+    const impact=bridgeImpact(),tick=el('pbAnalyzeImpactOk'),needed=impact.state!=='none';
+    if(impact.key!==dep.impact){dep.impact=impact.key;tick.checked=false;}
+    el('pbAnalyzeImpact').hidden=!needed;
+    // Written only on a change: every new text node starts another page-wide translation pass.
+    if(needed&&el('pbAnalyzeImpactText').dataset.uiLabel!==IMPACT[impact.state])setLabel(el('pbAnalyzeImpactText'),IMPACT[impact.state]);
+    const missing=needed&&!tick.checked;
+    el('pbAnalyzeButton').disabled=state.busy||state.checking||!el('pbInputsConfirmed').checked||missing;
+    return missing;
+  }
+  function resetImpactTick(){el('pbAnalyzeImpactOk').checked=false;syncAnalyze();}
   function renderDialog(){
     const item=dep.pending?.item;
     el('pbActivateWhich').textContent=item?T('Draft')+' '+shortId(item.deployment_id)+' · '+detailsOf(item):'';
@@ -405,23 +436,26 @@
     codeLine.append(setLabel(document.createElement('span'),'Code'),': ',code);
     fail.append(title,codeLine,why);
   }
-  async function loadDeployments(){
+  // True when this answer is the one now shown; false when a newer read or a cleared page replaced it.
+  // A quiet read shows no loading state, so an unchanged list keeps the tick of the owner.
+  async function loadDeployments(quiet=false){
     const bot=el('pbBot').value,token=++dep.token,epoch=state.epoch;
     if(bot!==dep.bot)dep.items=null;
     dep.bot=bot;dep.failure='';
-    if(!bot){dep.loading=false;renderDeploy();return;}
-    dep.loading=true;renderDeploy();
+    if(!bot){dep.loading=false;renderDeploy();return false;}
+    if(!quiet){dep.loading=true;renderDeploy();}
     try{
       const answer=await api('/api/quant/pine-bridge/deployments',{botId:bot,silent:true});
-      if(token!==dep.token||epoch!==state.epoch)return;
+      if(token!==dep.token||epoch!==state.epoch)return false;
       if(!Array.isArray(answer?.deployments))throw Object.assign(new Error('unexpected answer'),{code:'UNEXPECTED_ANSWER'});
+      dep.full=answer.deployments.length>=DEPLOY_LIST_FULL;
       dep.items=answer.deployments.filter(item=>item&&typeof item==='object'&&typeof item.deployment_id==='string'&&DEPLOY_ID.test(item.deployment_id)&&typeof item.state==='string');
     }catch(error){
-      if(token!==dep.token||epoch!==state.epoch)return;
-      if(error.status===401){clearPrivateState();return;}
+      if(token!==dep.token||epoch!==state.epoch)return false;
+      if(error.status===401){clearPrivateState();return false;}
       dep.items=null;dep.failure=String(error.code||error.status||'REQUEST_FAILED');
     }
-    dep.loading=false;renderDeploy();
+    dep.loading=false;renderDeploy();return true;
   }
   function resetDeployments(){
     dep.token++;dep.items=null;dep.loading=false;dep.failure='';dep.bot='';dep.pending=null;dep.activating=false;dep.result=null;
@@ -542,18 +576,39 @@
   async function submit(operation,body){
     const epoch=state.epoch;
     const fingerprint=operation+JSON.stringify(body);
-    if(state.failed.delete(fingerprint))state.requests.delete(fingerprint);
+    if(state.failed.delete(fingerprint)){state.requests.delete(fingerprint);state.accepted.delete(fingerprint);}
     let key=state.requests.get(fingerprint);if(!key){key=crypto.randomUUID();state.requests.set(fingerprint,key);}
     state.op=operation;state.fingerprint=fingerprint;hideFailure();
     setBusy(true);status(T('Submitting…'));
-    try{const job=await api('/api/quant/pine-bridge/'+operation,{method:'POST',botId:body.bot_id,silent:true,headers:{'Idempotency-Key':key},body:JSON.stringify(body)});if(epoch!==state.epoch)return;state.job=job.job_id;clearTimeout(state.timer);await poll();}
+    try{const job=await api('/api/quant/pine-bridge/'+operation,{method:'POST',botId:body.bot_id,silent:true,headers:{'Idempotency-Key':key},body:JSON.stringify(body)});if(epoch!==state.epoch)return;state.job=job.job_id;clearTimeout(state.timer);
+      // An accepted Analyze has already retired the READY Bridge, so the list below is read again.
+      if(operation==='analyze'){state.accepted.add(fingerprint);resetImpactTick();loadDeployments(true);}
+      await poll();}
     catch(e){if(epoch===state.epoch){setBusy(false);status(e.message);showFailure(e.code||'REQUEST_FAILED',null,e.message);}}
   }
-  function runAnalyze(){
-    if(state.busy)return;
+  const analyzeBody=()=>{
+    const values=reviewedValues();
+    return {bot_id:el('pbBot').value,pine_source:el('pbSource').value,source_name:el('pbName').value,effective_inputs:values,input_review:{source_hash:state.inspection.source_hash,confirmed:true}};
+  };
+  async function runAnalyze(){
+    if(state.busy||state.checking)return;
     try{
-      const values=reviewedValues();el('pbGenerate').hidden=true;state.source=null;state.draft=null;
-      submit('analyze',{bot_id:el('pbBot').value,pine_source:el('pbSource').value,source_name:el('pbName').value,effective_inputs:values,input_review:{source_hash:state.inspection.source_hash,confirmed:true}});
+      const body=analyzeBody(),fingerprint='analyze'+JSON.stringify(body);
+      // An accepted request only resumes its job under the same key. Any other request can retire the READY Bridge,
+      // so the list is read once more: the state may have changed in another tab.
+      if(!state.accepted.has(fingerprint)||state.failed.has(fingerprint)){
+        const epoch=state.epoch;state.checking=true;syncAnalyze();status(T('Submitting…'));
+        const read=await loadDeployments(true);
+        if(epoch!==state.epoch)return;
+        state.checking=false;
+        const missing=syncAnalyze();
+        if(state.busy)return;
+        // Nothing is sent when a newer read replaced this one or the request changed while the list was read.
+        if(!read||'analyze'+JSON.stringify(analyzeBody())!==fingerprint){status('');return;}
+        if(missing){status(T(TICK_FIRST));return;}
+      }
+      el('pbGenerate').hidden=true;state.source=null;state.draft=null;
+      submit('analyze',body);
     }catch(error){status(error.message);}
   }
   function runGenerate(){
@@ -564,7 +619,8 @@
   }
   el('pbAnalyze').addEventListener('submit',event=>{event.preventDefault();runAnalyze();});
   el('pbGenerate').addEventListener('submit',event=>{event.preventDefault();runGenerate();});
-  el('pbwRetry').addEventListener('click',()=>{hideFailure();if(state.op==='generate')runGenerate();else runAnalyze();});
+  // submit() hides the failure card. When nothing is sent, the card and its button stay.
+  el('pbwRetry').addEventListener('click',()=>{if(state.op==='generate')runGenerate();else runAnalyze();});
   el('pbCancel').addEventListener('click',async()=>{if(!state.job)return;try{await api('/api/quant/pine-bridge/jobs/'+state.job+'/cancel',{method:'POST',botId:el('pbBot').value,silent:true,body:'{}'});clearTimeout(state.timer);await poll();}catch(e){status(e.message);}});
   panel.addEventListener('click',event=>{
     const edit=event.target.closest('.pbw-edit'),back=event.target.closest('.pbw-back');
