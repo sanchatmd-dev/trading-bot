@@ -68,12 +68,10 @@ jobs:
               sleep 1
             done
           }
+          # A user manager that ran before the delegation keeps its old set of controllers: its units then have no
+          # io.max, although cgroup.controllers names io. So it starts again in every case.
+          sudo systemctl restart "user@$uid.service"
           wait_for_bus
-          controllers="/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/cgroup.controllers"
-          if ! grep -qw io "$controllers"; then
-            sudo systemctl restart "user@$uid.service"
-            wait_for_bus
-          fi
       - name: Set the write-back values of the test policy
         timeout-minutes: 2
         run: |
