@@ -1,6 +1,6 @@
 # Linux rehearsal of the small research run
 
-Status: **Draft. Nothing here is a permission.** Packages 3 and 4 of the plan. Stage A is written, and stages B and C are not written yet. Stage A has run on a runner and passed (2026-12-23). The first block of a cold start took about 27 s of the 30 s limit. Later starts are far faster. So the start test makes its tries before a job is submitted. No server is used.
+Status: **Draft. Nothing here is a permission.** Packages 3 and 4 of the plan. Stage A is written, and stages B and C are not written yet. Stage A has run on a runner and passed (2026-12-23). The case with leftovers in the storage folder was added after that run and has not run on a runner yet. The first block of a cold start took about 27 s of the 30 s limit. Later starts are far faster. So the start test makes its tries before a job is submitted. No server is used.
 
 Short names: P2 = the source of release `e579635`, unchanged. Code places are paths in P2. S5 = [checkpoint of 2 October](../../STAGING_STEP5_CHECKPOINT_2026-10-02.md). A **block** is up to 1,000 bars in one Python process. The **start test** runs the first block three times and stores nothing.
 
@@ -51,6 +51,15 @@ Before the first process it checks, without any change:
 - Linux, an absolute path of an executable file in `QUANT_RESEARCH_PYTHON`, a valid disk limit file, and the storage folder that belongs to this database.
 - A clean start: no storage lock; every storage record is a known record without a purpose; every pending entry is an empty folder that exactly one record names; no research unit except a masked, inactive stub with no process.
 
+A research job that was stopped hard can leave small names in the storage folder. The input may name them by count in its key `kept` (fields and limits: [request-sheet.md](request-sheet.md), section 8). The clean start then reads as follows:
+
+- No held lock `.storage-lock`. The number of real folders `.storage-lock.new-<uuid>` and `.storage-lock.old-<uuid>` is `kept.locks`. Any other name that begins with `.storage-lock` refuses.
+- The number of temporary record names `<uuid>.json.tmp` in the record folder is `kept.temps`. Each is a file, and it is not read, because its text may be cut off.
+- Every other record parses and has no purpose. Their number is `kept.records`.
+- Every pending entry is a real folder that exactly one record names, and it holds at most the bytes of that record. The bytes of all pending folders together are `kept.pendingBytes`.
+
+Without `kept` the three other counts are zero and the number of records is free. The test never removes a leftover. The line counts `records_before` and `records_after` count every name in the record folder, so they count a temporary record too. `pendingBytes` counts file sizes only, not the sizes of the folders. `locks_after` counts the kept crash folders too, and there is no `locks_before`.
+
 | Try | Rule |
 | --- | --- |
 | 1 | recorded only. A missed ready gate or the 30 second limit is allowed if the stop is proven. Any other fault ends the test |
@@ -68,7 +77,7 @@ A slow time does not end the test early. All three tries run, then the refusal i
 | Stop proven, cleaning failed | one record or file | unknown; the message ends |
 | Database lock lost, or the program is killed | one record, maybe the ready file, maybe the storage lock, maybe a unit for up to 30 s | unknown; the message ends |
 
-The test never deletes a record or a file itself. It proves a clean end with four comparisons: storage names before and after, no unknown research unit, equal row counts, and a release for each reservation. The service manager removes a finished unit a moment after the call has ended, so a unit list that differs is read again every 200 ms for at most 2.5 s.
+The test never deletes a record or a file itself. It proves a clean end with four comparisons: storage names before and after (the leftovers of `kept` are among these names), no unknown research unit, equal row counts, and a release for each reservation. The service manager removes a finished unit a moment after the call has ended, so a unit list that differs is read again every 200 ms for at most 2.5 s.
 
 The output is one JSON line. Exit 0 means `STARTED`, exit 2 means `REFUSED` with a clean end, and exit 3 means `UNKNOWN`. It holds counts, times and fixed codes, and no path, unit name, setting, script text or input value. A test build also writes one fixed word to stderr that names the check that refused; the build for the server writes nothing there.
 
@@ -94,13 +103,15 @@ Each stage gives a result alone. A later stage runs only when A has passed.
 
 | Stage | Content | Passes when |
 | --- | --- | --- |
-| **A** | disk limits for user units; PLAN alone and before each start test; start test with three start files: as planned (S), no cache at all (N), full cache (C), and once more with S after the file cache is dropped; wrong calls of the start file | each process ends by the rule of section 4, equal contract hash, nothing left, source unchanged, and every value of the warm tries of S was measured. The time bars are shown, but a missed bar does not fail the stage |
+| **A** | disk limits for user units; PLAN alone and before each start test; start test with three start files: as planned (S), no cache at all (N), full cache (C), and once more with S after the file cache is dropped; wrong calls of the start file; leftovers in the storage folder (below) | each process ends by the rule of section 4, equal contract hash, nothing left, source unchanged, and every value of the warm tries of S was measured. The time bars are shown, but a missed bar does not fail the stage, except in the case with leftovers |
 | **B** | wrong unit is refused; right worker starts; 20 s idle; SUBMIT; whole job; stop | job `NO_VALID_CANDIDATE`, foundation row `SUCCEEDED`, one attempt, 21 candidates, 105 blocks, never two units at once, one new data set folder, one new ATR file, no record, no pending file, worker stopped in 90 s |
 | **C** | health pause and restart from the last block; CANCEL; worker stop inside a block; wrong disk; late start; stop proof that fails | each case ends in the state that P2 describes, and the leftovers are exactly those of section 4 |
 
 In stage A the run with S decides. For N, C and the run with a dropped file cache, a missed ready gate or a proven time limit is a measurement and does not fail the stage. A run that ends in an unknown state always fails the stage, and no further process starts.
 
 A missed time bar is a result, but a missing value is not. If one of the ready time, the disk line time, the block time, the CPU time, the bytes read or written and the number of processes was never seen in try 2 or 3 of S, the stage fails with `MEASUREMENT_MISSING`. Only the throttled time may be missing. `PASS` does not say that the bars of 1,500 and 3,500 ms were met: the word `BAR:OK`, `BAR:READY` or `BAR:BLOCK` at the start of each start test line says it.
+
+The last case of stage A puts leftovers into the storage folder: a new and an old crash lock folder, one dataset record and its pending folder with 65,536 bytes. The start test with S runs once without `kept`: it must refuse with `SMALL_RUN_START_NOT_CLEAN` before any process, and the word on stderr must name the storage content as the check that refused. It runs once more with the right `kept`: it must end as `STARTED`, so here a missed time bar fails the stage. Then the driver removes exactly these leftovers, and the end check compares the storage names with the names before the first run.
 
 The release folder must hold no Python cache folder. A package may ship one, so the package folder must only hold the same number of cache entries at the end as before the first run.
 
@@ -150,9 +161,10 @@ Lines of stage A:
 | `RH_A_S`, `RH_A_N`, `RH_A_C` | `BAR:OK`, `BAR:READY`, `BAR:BLOCK` or `BAR:NA`, then one group `n:CODE:ready:row:block:cpu:throttled:readKiB:processes` for each try; in `RH_A_S` the last group, number 4, is the first try after the file cache was dropped |
 | `RH_A_CLEAN` | storage names, units, row counts, source and the empty cache folder after all runs |
 | `RH_A_REFUSE` | exit of the start file for a wrong module, an extra argument and another path |
+| `RH_A_KEPT` | the two runs with leftovers, without and with `kept`: `exit:refusal:tries` of each; a run that was not reached is `NA` |
 | `RH_A_FAULT` | `none`, or the step, the error name, the code, the message and the last telling lines of the error log, cleaned to the small set of characters and cut at 900. It comes from the runner with synthetic data, and it can name paths of the runner |
 
-The step names are `START`, `RUNNER`, `SOURCE`, `PYTHON`, `WORLD`, `PLAN`, `START_S`, `START_N`, `START_C`, `START_COLD`, `REFUSE`, `END`, `CLEANUP` and `DONE`. A failure before the driver starts is named in an annotation of the setup step.
+The step names are `START`, `RUNNER`, `SOURCE`, `PYTHON`, `WORLD`, `PLAN`, `START_S`, `START_N`, `START_C`, `START_COLD`, `REFUSE`, `KEPT`, `END`, `CLEANUP` and `DONE`. A failure before the driver starts is named in an annotation of the setup step.
 
 ## 10. Not covered
 

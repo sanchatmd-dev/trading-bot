@@ -156,6 +156,34 @@ export function planArgument(world,requestKey){
  return smallRunArgument(input);
 }
 
+/** The argument of the start test with its own key kept. PLAN alone does not know this key. */
+export const keptArgument=(argument,kept)=>JSON.stringify({...JSON.parse(argument),kept});
+
+/** Leftovers of stopped jobs in the storage folder of this world: a new and an old lock folder of a crash, one
+ * dataset record and its pending folder that holds bytes. kept names them for the start test. remove() takes
+ * exactly these away again. A write that fails removes them too.
+ */
+export function writeKeptLeftovers(storageRoot,bytes=65536){
+ const pending='.pending-'+randomUUID(),old='.storage-lock.old-'+randomUUID();
+ const folders=['.storage-lock.new-'+randomUUID(),old,pending].map(name=>path.join(storageRoot,name));
+ const record=path.join(storageRoot,'.storage-reservations',randomUUID()+'.json');
+ const remove=()=>{
+  fs.rmSync(record,{force:true});
+  for(const folder of folders)fs.rmSync(folder,{recursive:true,force:true});
+ };
+ try{
+  for(const folder of folders)fs.mkdirSync(folder,{mode:0o700});
+  fs.writeFileSync(path.join(storageRoot,old,'owner.json'),'{}',{mode:0o600});
+  fs.writeFileSync(path.join(storageRoot,pending,'chunk-00000.jsonl'),Buffer.alloc(bytes,'x'),{mode:0o600});
+  fs.writeFileSync(record,JSON.stringify({diskBytes:bytes,tempBytes:bytes,pendingName:pending,createdAt:Date.now()}),
+   {mode:0o600});
+ }catch(error){
+  remove();
+  throw error;
+ }
+ return {kept:{locks:2,temps:0,records:1,pendingBytes:bytes},remove};
+}
+
 // PLAN, then the start-test input of the first block on stdout instead of a start test.
 const PAYLOAD_MAIN="for(const name of ['log','info','warn','error','debug'])console[name]=()=>{};\n"+
  'const deps=await openSmallRun();\n'+

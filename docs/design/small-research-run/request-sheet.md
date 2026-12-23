@@ -164,6 +164,23 @@ Not covered by the local tests: the stored run of the server was written by an o
 
 The start test (package 4, `tools/small-run/start-test-source.mjs`, design in [linux-rehearsal.md](linux-rehearsal.md), section 4) prints one JSON line. The caller reads the exit first, then `refusal`.
 
+Its input is the PLAN input. It may hold one more key, `kept`, for the leftovers that stopped jobs may keep in the storage folder:
+
+```json
+"kept": {"locks": 0, "temps": 0, "records": 0, "pendingBytes": 0}
+```
+
+| Count | Range | What it counts |
+| --- | --- | --- |
+| `locks` | 0 to 2 | folders `.storage-lock.new-<uuid>` and `.storage-lock.old-<uuid>` |
+| `temps` | 0 to 2 | temporary record names `<uuid>.json.tmp` in the record folder; `locks` and `temps` together are at most 2 |
+| `records` | 0 to 4 | all other records of the record folder |
+| `pendingBytes` | 0 to 268435456 | the bytes in all pending folders together |
+
+`kept` is closed: it holds exactly these four whole numbers, else the refusal is `SMALL_RUN_INPUT_INVALID`. The whole input still has at most 4,096 bytes. Only the start test knows the key; PLAN, SUBMIT, READ and CANCEL refuse it. With `kept` each count must fit exactly, else the refusal is `SMALL_RUN_START_NOT_CLEAN`. Without `kept` there is no crash lock folder, no temporary record and no byte in a pending folder, and the number of records is free. A held lock `.storage-lock` always refuses. A pending entry that is a file, such as `.pending-atr14-<uuid>.json`, also always refuses, with or without `kept`.
+
+`pendingBytes` is the sum of the sizes of the files in the pending folders. The sizes of the folders themselves are not counted. In the output, `locks_after` counts every name that begins with `.storage-lock`, so it counts the kept crash folders too. There is no `locks_before`. After a good run it equals `kept.locks`, which may be above 0.
+
 | Exit | `outcome` | `refusal` | Meaning for the caller |
 | --- | --- | --- | --- |
 | 0 | `STARTED` | none | three tries ran, both time bars were met, nothing stayed |

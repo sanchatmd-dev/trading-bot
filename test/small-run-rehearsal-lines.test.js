@@ -7,12 +7,12 @@ import os from 'node:os';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {CODES,KEYS,STEPS_A,barValue,cleanValue,code,coldValue,faultValue,formatLines,judgeStart,majorsValue,
-  planValue,refuseValue,runnerValue,slowestWarm,sourceValue,startFileFor,startValue,statusValue,tryGroup,
+import {CODES,KEYS,STEPS_A,barValue,cleanValue,code,coldValue,faultValue,formatLines,judgeKept,judgeStart,keptValue,
+  majorsValue,planValue,refuseValue,runnerValue,slowestWarm,sourceValue,startFileFor,startValue,statusValue,tryGroup,
   valuePattern} from '../tools/small-run/rehearsal/lines.mjs';
-import {HEALTH_LIMITS,MARKER,capacityPolicy,deviceNumbers,diskDevice,environmentText,ioControls,payloadProgram,
-  planArgument,pythonPath,startHealthPage,storageNames,unitText,writeStandIn,writeStartFiles,
-  writeWorldConfig} from '../tools/small-run/rehearsal/world.mjs';
+import {HEALTH_LIMITS,MARKER,capacityPolicy,deviceNumbers,diskDevice,environmentText,ioControls,keptArgument,
+  payloadProgram,planArgument,pythonPath,startHealthPage,storageNames,unitText,writeKeptLeftovers,writeStandIn,
+  writeStartFiles,writeWorldConfig} from '../tools/small-run/rehearsal/world.mjs';
 import {checkSmallRunInput} from '../tools/small-run/request.mjs';
 import {SMALL_RUN_START_LIBRARY} from '../tools/small-run/start-test-source.mjs';
 import {validateCapacityPolicy} from '../src/quant-research/capacity-contract.js';
@@ -35,7 +35,7 @@ test('a stage that reached nothing still has every key with NA',()=>{
     assert.deepEqual(invalid,[]);
     assert.equal(file,keys.map(([key])=>key+'=NA\n').join(''));
   }
-  assert.deepEqual([KEYS.A.length,KEYS.B.length,KEYS.C.length],[11,11,9]);
+  assert.deepEqual([KEYS.A.length,KEYS.B.length,KEYS.C.length],[12,11,9]);
   for(const stage of ['A','B','C'])assert.deepEqual(KEYS[stage].at(-1),['RH_'+stage+'_FAULT',900]);
 });
 
@@ -63,6 +63,8 @@ test('the longest values of stage A stay inside their limits',()=>{
     RH_A_S:coldValue(three,{tries:[big(1)]}),RH_A_N:three,RH_A_C:three,
     RH_A_CLEAN:cleanValue({store:false,units:999,rows:false,source:false,cacheEmpty:false}),
     RH_A_REFUSE:refuseValue({module:255,args:255,path:255}),
+    RH_A_KEPT:keptValue({without:{exit:255,report:{refusal:longest,tries:[1,2,3]}},
+      kept:{exit:255,report:{refusal:longest,tries:[1,2,3]}}}),
     RH_A_FAULT:faultValue({step:'START_S',name:'Error',code:'X',message:'m '.repeat(900),log:['y '.repeat(500)]})
   };
   assert.deepEqual(formatLines('A',values).invalid,[]);
@@ -77,6 +79,7 @@ test('unreached parts of a value are NA',()=>{
   assert.equal(planValue(),'P:NA,HASH:NA,COUNTS:NA,BARS:NA');
   assert.equal(cleanValue(),'STORE:NA,UNITS:NA,ROWS:NA,SOURCE:NA,CACHE_N:NA');
   assert.equal(refuseValue(),'MODULE:NA,ARGS:NA,PATH:NA');
+  assert.equal(keptValue(),'WITHOUT:NA,WITH:NA');
   assert.equal(startValue(null),'NA');
   assert.equal(coldValue('NA',null),'NA,NA');
   assert.equal(tryGroup(1,{ok:false,code:null}),'1:NA:NA:NA:NA:NA:NA:NA:NA');
@@ -166,6 +169,60 @@ test('the rule of each run of the start test',()=>{
   assert.equal(judgeStart(run(report(),0,{timedOut:true}),'S'),'PROGRAM_TIMEOUT');
   assert.equal(judgeStart(run({ok:true},0),'S'),'BAD_OUTPUT');
   assert.equal(judgeStart(run(report({tries:[entry(1)]}),0),'S'),'BAD_OUTPUT');
+});
+
+test('with leftovers the run without kept refuses and the run with kept starts',()=>{
+  const word=name=>'Error: small-run-start '+name+'\n';
+  const run=(value,exit,stderr=word('STORAGE_CONTENT'))=>({report:value,exit,timedOut:false,stderr});
+  const unclean=refused('SMALL_RUN_START_NOT_CLEAN',[]),started=report();
+  assert.equal(judgeKept(run(unclean,2),false),'NONE');
+  // The same code with another check is not the refusal of the leftovers.
+  for(const stderr of [word('UNIT_LIST'),word('UNIT_REFUSED'),word('STORAGE_READ'),''])
+    assert.equal(judgeKept(run(unclean,2,stderr),false),'KEPT_NOT_REFUSED',stderr);
+  assert.equal(judgeKept(run(started,0),true),'NONE');
+  assert.equal(judgeKept(run(started,0),false),'KEPT_NOT_REFUSED');
+  assert.equal(judgeKept(run(refused('SMALL_RUN_START_NOT_CLEAN',[entry(1)]),2),false),'KEPT_NOT_REFUSED');
+  assert.equal(judgeKept(run(refused('SMALL_RUN_START_ENVIRONMENT',[]),2),false),'SMALL_RUN_START_ENVIRONMENT');
+  assert.equal(judgeKept(run(unclean,2),true),'SMALL_RUN_START_NOT_CLEAN');
+  // With kept only a start passes: a slow result is not one.
+  assert.equal(judgeKept(run(refused('SMALL_RUN_START_BLOCK_SLOW'),2),true),'SMALL_RUN_START_BLOCK_SLOW');
+  assert.equal(judgeKept(run(report({tries:[entry(1)]}),0),true),'BAD_OUTPUT');
+  assert.equal(judgeKept(run(unclean,0),false),'EXIT_MISMATCH');
+  assert.equal(judgeKept(run(null,1),true),'NO_OUTPUT');
+  assert.equal(judgeKept({...run(started,0),timedOut:true},true),'PROGRAM_TIMEOUT');
+  assert.equal(keptValue({without:run(unclean,2),kept:run(started,0)}),
+    'WITHOUT:2:SMALL_RUN_START_NOT_CLEAN:0,WITH:0:NONE:3');
+  assert.equal(keptValue({without:run(unclean,2)}),'WITHOUT:2:SMALL_RUN_START_NOT_CLEAN:0,WITH:NA');
+  assert.ok(CODES.includes('KEPT_NOT_REFUSED')&&STEPS_A.includes('KEPT'));
+});
+
+test('the leftovers of the rehearsal are named by their kept and are removed again',async t=>{
+  const folder=await fs.mkdtemp(path.join(os.tmpdir(),'small-run-world-'));
+  t.after(()=>fs.rm(folder,{recursive:true,force:true}));
+  await fs.mkdir(path.join(folder,'.storage-reservations'));
+  const before=storageNames(folder);
+  const leftovers=writeKeptLeftovers(folder);
+  assert.deepEqual(leftovers.kept,{locks:2,temps:0,records:1,pendingBytes:65536});
+  const {names,records}=JSON.parse(storageNames(folder));
+  assert.equal(records.length,1);
+  assert.deepEqual(names.map(name=>name.replace(/[a-f0-9-]{36}$/,'ID')),
+    ['.pending-ID','.storage-lock.new-ID','.storage-lock.old-ID']);
+  const record=JSON.parse(await fs.readFile(path.join(folder,'.storage-reservations',records[0]),'utf8'));
+  assert.deepEqual([record.pendingName,record.diskBytes,record.tempBytes,record.purpose],[names[0],65536,65536,undefined]);
+  assert.equal((await fs.stat(path.join(folder,names[0],'chunk-00000.jsonl'))).size,65536);
+  leftovers.remove();
+  assert.equal(storageNames(folder),before);
+  const argument=planArgument({engineHash:'b'.repeat(64),sourceHash:'c'.repeat(64),lockHash:'d'.repeat(64)},
+    'rehearsal-key-1');
+  assert.deepEqual(JSON.parse(keptArgument(argument,leftovers.kept)),{...JSON.parse(argument),kept:leftovers.kept});
+});
+
+test('leftovers that cannot be written completely leave no name behind',async t=>{
+  const folder=await fs.mkdtemp(path.join(os.tmpdir(),'small-run-world-'));
+  t.after(()=>fs.rm(folder,{recursive:true,force:true}));
+  // Without the record folder the last write fails, after the folders and their files are there.
+  assert.throws(()=>writeKeptLeftovers(folder),{code:'ENOENT'});
+  assert.deepEqual(await fs.readdir(folder),[]);
 });
 
 test('the slowest warm block chooses the start file of the later stages',()=>{

@@ -13,10 +13,11 @@ import os from 'node:os';
 import path from 'node:path';
 import {buildSmallRunStartProgram} from '../start-test-source.mjs';
 import {buildSmallRunProgram} from '../submit-source.mjs';
-import {cleanValue,coldValue,faultValue,formatLines,judgeStart,majorsValue,planValue,refuseValue,runnerValue,
- slowestWarm,sourceValue,startFileFor,startValue,statusValue,tellingLines} from './lines.mjs';
-import {createWorldDatabase,diskDevice,dropWorldDatabase,openReader,payloadProgram,planArgument,pythonPath,
- startHealthPage,storageNames,syntheticScript,writeStandIn,writeStartFiles,writeWorldConfig} from './world.mjs';
+import {cleanValue,coldValue,faultValue,formatLines,judgeKept,judgeStart,keptValue,majorsValue,planValue,
+ refuseValue,runnerValue,slowestWarm,sourceValue,startFileFor,startValue,statusValue,tellingLines} from './lines.mjs';
+import {createWorldDatabase,diskDevice,dropWorldDatabase,keptArgument,openReader,payloadProgram,planArgument,
+ pythonPath,startHealthPage,storageNames,syntheticScript,writeKeptLeftovers,writeStandIn,writeStartFiles,
+ writeWorldConfig} from './world.mjs';
 
 const RELEASE_COMMIT='e57963548381768c038986ce1abcc7848f41c6d2';
 const RELEASE_TREE='8dc0cb066cea07012984485c8845196569f1cc4b';
@@ -210,8 +211,8 @@ async function stageA(env){
   before={names:storageNames(storageRoot),rows:await reader.counts()};
 
   const argument=planArgument(world,'rehearsal-'+randomUUID());
-  const program=async(name,text,startFile,timeoutMs)=>{
-   const result=await run(process.execPath,['--input-type=module','-',argument],{input:text,cwd:release,
+  const program=async(name,text,startFile,timeoutMs,input=argument)=>{
+   const result=await run(process.execPath,['--input-type=module','-',input],{input:text,cwd:release,
     env:{...config.env,QUANT_RESEARCH_PYTHON:startFile,PATH:env.PATH},timeoutMs,graceMs:60000});
    fs.writeFileSync(path.join(logs,name+'.out'),result.stdout);
    fs.writeFileSync(path.join(logs,name+'.err'),result.stderr);
@@ -286,6 +287,24 @@ async function stageA(env){
    const other=await call(['-m','robot_quant.research_chunk'],{...calls,PYTHONPATH:release+'/quant_lab/src'});
    values.RH_A_REFUSE=refuseValue({module:module.exit,args:extra.exit,path:other.exit});
    if([module,extra,other].some(result=>result.exit!==64))throw failure('REFUSE_WRONG_EXIT');
+
+   // Leftovers of stopped jobs: refused without kept, started with it. They are removed before the end check.
+   begin('KEPT');
+   const leftovers=writeKeptLeftovers(storageRoot),runs={};
+   try{
+    for(const [name,input] of [['without',argument],['kept',keptArgument(argument,leftovers.kept)]]){
+     const result=await program('start-'+name,startText,files.S,320000,input);
+     runs[name]=result;
+     values.RH_A_KEPT=keptValue(runs);
+     const verdict=judgeKept(result,name==='kept');
+     // A fault ends the case, so no second process follows a state that is not known.
+     if(verdict!=='NONE')throw failure(verdict,{message:['exit',result.exit,'sqlstate',
+      result.report?.plan?.sqlstate].join(' '),log:tellingLines(result.stderr)});
+     if(result.report.plan?.contract_hash!==hashes[0])throw failure('HASH_DIFFERS');
+     if(!sameCounts(result.report.plan))throw failure('ROWS_CHANGED');
+     update();
+    }
+   }finally{leftovers.remove();}
   }
  }catch(error){record(error);}
 

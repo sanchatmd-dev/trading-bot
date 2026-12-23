@@ -104,7 +104,7 @@ The GO message must stay valid until the latest start of RUN plus 2,445 s plus t
 ## 5. Storage rule
 
 1. The records in the storage folder must equal the list of PREP by name and count, before RUN and again at the end.
-2. Old records of the RW day may stay, at most 4 (decision 8). They only use room (`src/quant-research/storage-budget.js:317-384`). They must still be there, unchanged, at the end. The limit of 3 of the RW lane does not apply.
+2. Old records of the RW day may stay, at most 4 (decision 8). They only use room (`src/quant-research/storage-budget.js:317-384`). They must still be there, unchanged, at the end. The limit of 3 of the RW lane does not apply. A job that was stopped hard can also leave small lock folders, temporary record names and bytes in pending folders. The input of the start test must then name each count in its key `kept` (limits and rules: [request-sheet.md](request-sheet.md), section 8).
 3. Room must be enough for 7,473,152 bytes (bars), 2,097,152 bytes (ATR file) and 4,096 bytes for each process. Sources: 5,250 x 1,024 + 2,097,152 (`src/quant-research/dataset-store.js:9, 82`); `src/quant-research/research-dataset-store.js:10, 68`; `src/quant-research/process-supervisor.js:90`.
 4. If room is not enough, there is no run. A clean-up is a separate round: at least 24 h, own GOs, and Paper stopped for up to about 20 min.
 

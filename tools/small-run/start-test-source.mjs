@@ -5,6 +5,9 @@
 // This file only holds text. The sender gives SMALL_RUN_START_PROGRAM to
 //   node --input-type=module - <PLAN input>
 // with the release folder as working directory and the environment that the research worker will get.
+// The PLAN input of the start test may hold one more key, kept: the leftovers of stopped jobs that may be in the
+// storage folder, as counts {locks, temps, records, pendingBytes}. The program takes it out before PLAN reads
+// the input, so the input of PLAN, SUBMIT, READ and CANCEL stays as it is.
 // The text is SMALL_RUN_LIBRARY of submit-source.mjs, then the functions below, then one main call.
 // PLAN runs first in the same process and hands the stored contract over in memory only.
 //
@@ -44,6 +47,11 @@ const START_CAUSES=['reservation_failed','spawn_failed','cleanup_failed','close_
  'unknown'];
 const START_PENDING=/^\.pending-(?:[a-f0-9-]+|atr14-[a-f0-9-]+\.json)$/;
 const START_RECORD_KEYS=['diskBytes','tempBytes','pendingName','createdAt','purpose'];
+// What a job that was stopped hard can leave: a lock folder of a crash and a record that never got its name.
+const START_LOCK_LEFT=/^\.storage-lock\.(?:new|old)-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+const START_TEMP_RECORD=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.json\.tmp$/;
+// The largest value of each count of kept. Locks and temporary records together are at most 2.
+const START_KEPT_MAX=Object.freeze({locks:2,temps:2,records:4,pendingBytes:268435456});
 
 const startWord=(list,value)=>typeof value!=='string'?null:list.includes(value)?value:'OTHER';
 // A refusal with one fixed word that names the check. The word is not part of the report of the program.
@@ -108,21 +116,50 @@ async function startBytes(fsp,folder,depth=0){
  return bytes;
 }
 
-/** Clean start of the storage folder: no lock, only known records without a purpose, only empty pending folders. */
-async function startCleanStorage(fsp,root,listing){
- if(listing.names.some(name=>name.startsWith('.storage-lock')))return false;
+/** The key kept of the input: exactly its four counts, each a whole number inside its limit. */
+function startCheckKept(value){
+ const names=Object.keys(START_KEPT_MAX);
+ if(value===null||typeof value!=='object'||Array.isArray(value)||Object.keys(value).length!==names.length||
+  !names.every(name=>Object.hasOwn(value,name)&&Number.isSafeInteger(value[name])&&value[name]>=0&&
+   value[name]<=START_KEPT_MAX[name])||value.locks+value.temps>2)refuse('SMALL_RUN_INPUT_INVALID');
+ return value;
+}
+
+/** Clean start of the storage folder: no held lock, only known records without a purpose, and only pending folders
+ * that one record names. kept says how many leftovers are there, and each count must fit exactly. Without kept
+ * there is no lock folder of a crash, no temporary record and no byte in a pending folder, and the number of
+ * records is free.
+ */
+async function startCleanStorage(fsp,root,listing,kept){
+ const expected=kept??{locks:0,temps:0,records:null,pendingBytes:0};
+ const locks=listing.names.filter(name=>name.startsWith('.storage-lock'));
+ if(locks.length!==expected.locks)return false;
+ for(const name of locks)
+  if(!START_LOCK_LEFT.test(name)||!(await fsp.lstat(startPath.join(root,name))).isDirectory())return false;
  const records=[];
+ let temps=0;
  for(const name of listing.records){
+  if(START_TEMP_RECORD.test(name)){
+   // Its text may be cut off, so it is not read.
+   if(!(await fsp.lstat(startPath.join(root,'.storage-reservations',name))).isFile())return false;
+   temps++;
+   continue;
+  }
   const record=await startRecord(fsp,root,name);
   if(!record)return false;
   records.push(record);
  }
+ if(temps!==expected.temps||(expected.records!==null&&records.length!==expected.records))return false;
+ let pendingBytes=0;
  for(const name of listing.names.filter(item=>item.startsWith('.pending-'))){
   const full=startPath.join(root,name),stat=await fsp.lstat(full);
-  if(!stat.isDirectory()||await startBytes(fsp,full)!==0)return false;
-  if(records.filter(record=>record.pendingName===name).length!==1)return false;
+  const owners=records.filter(record=>record.pendingName===name);
+  if(!stat.isDirectory()||owners.length!==1)return false;
+  const bytes=await startBytes(fsp,full);
+  if(bytes>Math.min(owners[0].diskBytes,owners[0].tempBytes))return false;
+  pendingBytes+=bytes;
  }
- return true;
+ return pendingBytes===expected.pendingBytes;
 }
 
 function startGroupPath(cgroupRoot,group){
@@ -351,9 +388,11 @@ async function startEndCheck(context,result){
 }
 
 /** The start test on the contract of one PLAN. counts are the row counts that PLAN read before its transaction.
- * began is called just before the first process. why names the check that refused. seams is for tests only.
+ * kept is the checked key of the input, or null. began is called just before the first process. why names the
+ * check that refused. seams is for tests only.
  */
-async function startSmallRun(held,deps,signal,{counts,began=()=>{},seams:replaced={},limits:bounds={}}={}){
+async function startSmallRun(held,deps,signal,
+ {counts,kept=null,began=()=>{},seams:replaced={},limits:bounds={}}={}){
  const seams={...startSeams(deps),...replaced},limits={...START_LIMITS,...bounds};
  const result={ok:false,outcome:'UNKNOWN',refusal:null,why:null,exit:3,tries:[],
   storage:{records_before:null,records_after:null,pending_before:null,pending_after:null,locks_after:null,equal:null},
@@ -380,7 +419,7 @@ async function startSmallRun(held,deps,signal,{counts,began=()=>{},seams:replace
    before.units=units;
    result.units.before=units.total;
    check=units.refused!==0?'UNIT_REFUSED':'STORAGE_CONTENT';
-   clean=units.refused===0&&await startCleanStorage(seams.fsp,root,listing);
+   clean=units.refused===0&&await startCleanStorage(seams.fsp,root,listing,kept);
   }catch{}
   if(!clean)startRefuse('SMALL_RUN_START_NOT_CLEAN',check);
   step='PAYLOAD';
@@ -474,11 +513,13 @@ async function runSmallRunStartProgram(){
   exit=state.exit;
  };
 
- let input=null;
+ let input=null,kept=null;
  try{
   const text=process.argv[2];
   if(typeof text!=='string'||Buffer.byteLength(text)>INPUT_MAX_BYTES)refuse('SMALL_RUN_INPUT_INVALID');
   input=JSON.parse(text);
+  // Only the start test knows kept, so PLAN gets the closed input that it knows.
+  if(Object.hasOwn(input,'kept')){kept=startCheckKept(input.kept);delete input.kept;}
   checkSmallRunInput(input);
   if(input.mode!=='PLAN')refuse('SMALL_RUN_INPUT_INVALID');
  }catch{
@@ -492,7 +533,7 @@ async function runSmallRunStartProgram(){
  output.plan=state.report;
  if(!held){planEnd();return finish();}
  const result=await startSmallRun(held,deps,controller.signal,
-  {counts:state.report.counts_before,began:()=>{testing=true;}});
+  {counts:state.report.counts_before,kept,began:()=>{testing=true;}});
  const {exit:code,why,...report}=result;
  // Only a test build names the refusing check on stderr. The build for the server writes the one line only.
  if(ACCEPTED_SOURCE_HASH!==null&&why)try{fs.writeSync(2,'Error: small-run-start '+why+'\n');}catch{}

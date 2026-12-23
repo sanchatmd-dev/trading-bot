@@ -14,7 +14,7 @@ import {START_FILE_MODE,buildStartFile} from '../tools/small-run/start-file.mjs'
 
 // The functions of the program text, loaded without a main call.
 const library=await import('data:text/javascript,'+encodeURIComponent(
-  SMALL_RUN_LIBRARY+SMALL_RUN_START_LIBRARY+'export {startSmallRun,START_LIMITS};\n'));
+  SMALL_RUN_LIBRARY+SMALL_RUN_START_LIBRARY+'export {startSmallRun,startCheckKept,START_LIMITS};\n'));
 const MARKER='PRIVATE-MARKER-41aa';
 const RESULT_KEYS=['n','ok','code','phase','cause','ready_ms','row_ms','block_ms','cpu_ms','throttled_ms','read_bytes',
   'write_bytes','processes','released'];
@@ -31,7 +31,7 @@ const fault=(code,stopped=true,phase,cause)=>({code,stopped,...(phase?{ioDiagnos
 const exists=async target=>fs.stat(target).then(()=>true,()=>false);
 
 /** A temporary storage folder, a fake budget and a fake evaluator. steps describes each call in order. */
-async function world(t,{steps=[],units='',unitsAfter,groups={},ledgerFolder=true}={}){
+async function world(t,{steps=[],units='',unitsAfter,groups={},ledgerFolder=true,recordName=randomUUID}={}){
   const base=await fs.mkdtemp(path.join(os.tmpdir(),'small-run-start-'));
   t.after(()=>fs.rm(base,{recursive:true,force:true}));
   const root=path.join(base,'storage'),ledger=path.join(root,'.storage-reservations');
@@ -44,7 +44,7 @@ async function world(t,{steps=[],units='',unitsAfter,groups={},ledgerFolder=true
   let active=0,listed=0;
   const budget={root,reserve:async options=>{
     await fs.mkdir(ledger,{recursive:true});
-    const record=path.join(ledger,randomUUID()+'.json');
+    const record=path.join(ledger,recordName()+'.json');
     await fs.writeFile(record,JSON.stringify({...options,createdAt:1}));
     return {release:async()=>{released.push(record);await fs.rm(record);}};
   }};
@@ -90,6 +90,7 @@ async function world(t,{steps=[],units='',unitsAfter,groups={},ledgerFolder=true
 
 async function newestPending(ledger){
   for(const name of await fs.readdir(ledger)){
+    if(!name.endsWith('.json'))continue;
     const value=JSON.parse(await fs.readFile(path.join(ledger,name),'utf8'));
     if(value.purpose==='quant-io-readiness-v1')return value.pendingName;
   }
@@ -281,6 +282,222 @@ test('an unclean store or an unknown unit refuses before any process',async t=>{
   }
 });
 
+/** The leftovers of stopped jobs: a lock folder of a crash, a temporary record, a record whose pending folder
+ * holds 100 bytes, and a record without a folder. kept names exactly this state.
+ */
+async function leftovers(t,{steps}={}){
+  const w=await world(t,{steps});
+  const at={lock:'.storage-lock.new-'+randomUUID(),temp:randomUUID()+'.json.tmp',pending:'.pending-'+randomUUID(),
+    first:randomUUID()+'.json',second:randomUUID()+'.json'};
+  await fs.mkdir(path.join(w.root,at.lock));
+  await fs.writeFile(path.join(w.ledger,at.temp),'{"cut');
+  await fs.mkdir(path.join(w.root,at.pending));
+  await fs.writeFile(path.join(w.root,at.pending,'part'),'x'.repeat(100));
+  await fs.writeFile(path.join(w.ledger,at.first),record(at.pending));
+  await fs.writeFile(path.join(w.ledger,at.second),record('.pending-'+randomUUID()));
+  return {w,at,kept:{locks:1,temps:1,records:2,pendingBytes:100}};
+}
+const names=async w=>[(await fs.readdir(w.root)).sort(),(await fs.readdir(w.ledger)).sort()];
+const refusedClean=async(w,extra,name)=>{
+  const result=await w.start(extra);
+  assert.deepEqual([result.refusal,result.exit,result.tries.length,w.calls.length,result.storage.equal],
+    ['SMALL_RUN_START_NOT_CLEAN',2,0,0,true],name);
+};
+
+test('the leftovers that kept names pass and stay',async t=>{
+  const {w,kept}=await leftovers(t);
+  const before=await names(w);
+  const result=await w.start({kept});
+  assert.deepEqual([result.refusal,result.outcome,result.tries.length],[null,'STARTED',3]);
+  // records counts every name in the record folder, so the temporary record counts too.
+  assert.deepEqual(result.storage,{records_before:3,records_after:3,pending_before:1,pending_after:1,locks_after:1,
+    equal:true});
+  assert.deepEqual(await names(w),before);
+});
+
+test('the largest leftovers and a full pending folder pass',async t=>{
+  const w=await world(t);
+  for(const kind of ['new','old'])await fs.mkdir(path.join(w.root,'.storage-lock.'+kind+'-'+randomUUID()));
+  for(let n=0;n<4;n++){
+    const pending='.pending-'+randomUUID();
+    await fs.writeFile(path.join(w.ledger,randomUUID()+'.json'),record(pending));
+    await fs.mkdir(path.join(w.root,pending));
+    // A folder may hold as many bytes as its record reserves, and no more.
+    if(n<2)await fs.writeFile(path.join(w.root,pending,'part'),'x'.repeat(4096));
+  }
+  assert.equal((await w.start({kept:{locks:2,temps:0,records:4,pendingBytes:8192}})).refusal,null);
+  const temps=await world(t);
+  const pending='.pending-'+randomUUID(),first=randomUUID()+'.json';
+  await fs.writeFile(path.join(temps.ledger,first),record(pending));
+  // One temporary record beside its record, and one alone.
+  await fs.link(path.join(temps.ledger,first),path.join(temps.ledger,first+'.tmp'));
+  await fs.writeFile(path.join(temps.ledger,randomUUID()+'.json.tmp'),'');
+  assert.equal((await temps.start({kept:{locks:0,temps:2,records:1,pendingBytes:0}})).refusal,null);
+});
+
+test('one wrong name in the storage folder refuses before any process',async t=>{
+  const swapLock=next=>async(w,at)=>{await fs.rmdir(path.join(w.root,at.lock));await fs.mkdir(path.join(w.root,next));};
+  const swapTemp=next=>async(w,at)=>fs.rename(path.join(w.ledger,at.temp),path.join(w.ledger,next));
+  const rewrite=text=>async(w,at)=>fs.writeFile(path.join(w.ledger,at.second),text);
+  const other=()=>'.pending-'+randomUUID();
+  const cases={
+    'a held lock in place of the crash folder':swapLock('.storage-lock'),
+    'another lock name':swapLock('.storage-lock.tmp-'+randomUUID()),
+    'a crash name without a full id':swapLock('.storage-lock.new-'+'a'.repeat(8)),
+    'a crash name with text after the id':swapLock('.storage-lock.new-'+randomUUID()+'x'),
+    'a temporary name with text before the id':swapTemp('x-'+randomUUID()+'.json.tmp'),
+    'a record with an unknown key':rewrite(record(other(),{other:1})),
+    'a record file above 4096 bytes':rewrite(record(other())+' '.repeat(4096)),
+    'a held lock beside the crash folder':async w=>fs.mkdir(path.join(w.root,'.storage-lock')),
+    'a crash name that is a file':async(w,at)=>{
+      await fs.rmdir(path.join(w.root,at.lock));
+      await fs.writeFile(path.join(w.root,at.lock),'');
+    },
+    'a temporary name without a full id':swapTemp('abc.json.tmp'),
+    'a temporary name of another kind':swapTemp(randomUUID()+'.tmp'),
+    'a temporary record that is a folder':async(w,at)=>{
+      await fs.rm(path.join(w.ledger,at.temp));
+      await fs.mkdir(path.join(w.ledger,at.temp));
+    },
+    'a readiness record':rewrite(record('.pending-'+randomUUID(),{purpose:'quant-io-readiness-v1'})),
+    'a record that is no JSON':rewrite('{'),
+    'a pending folder without a record':async w=>fs.mkdir(path.join(w.root,'.pending-'+randomUUID())),
+    'a pending folder that two records name':async(w,at)=>fs.writeFile(path.join(w.ledger,at.second),record(at.pending)),
+    'a pending file':async(w,at)=>{
+      const pending=other();
+      await fs.writeFile(path.join(w.root,pending),'');
+      // The record that has no folder names the file, so only this one rule is broken.
+      await fs.writeFile(path.join(w.ledger,at.second),record(pending));
+    }
+  };
+  for(const [name,change] of Object.entries(cases)){
+    const {w,at,kept}=await leftovers(t);
+    await change(w,at);
+    await refusedClean(w,{kept},name);
+  }
+});
+
+test('a link in place of a real folder or file is not followed',async t=>{
+  const cases={
+    'the crash lock folder':(w,at)=>path.join(w.root,at.lock),
+    'the temporary record':(w,at)=>path.join(w.ledger,at.temp),
+    'a record':(w,at)=>path.join(w.ledger,at.second),
+    'the pending folder':(w,at)=>path.join(w.root,at.pending),
+    'a file in the pending folder':(w,at)=>path.join(w.root,at.pending,'part')
+  };
+  for(const [name,place] of Object.entries(cases)){
+    const {w,at,kept}=await leftovers(t);
+    const target=place(w,at);
+    // No link is made: lstat of the seam reports one, while stat still sees what is there.
+    const lstat=async full=>full===target?{isDirectory:()=>false,isFile:()=>false,size:0}:fs.lstat(full);
+    await refusedClean(w,{kept,seams:{fsp:{...fs,lstat}}},name);
+  }
+});
+
+test('the smaller of the two reserved values bounds a pending folder',async t=>{
+  const cases=[['the disk value above',{diskBytes:8192,tempBytes:4096},'SMALL_RUN_START_NOT_CLEAN'],
+    ['the temporary value above',{diskBytes:4096,tempBytes:8192},'SMALL_RUN_START_NOT_CLEAN'],
+    ['both values above',{diskBytes:8192,tempBytes:8192},null]];
+  for(const [name,values,refusal] of cases){
+    const w=await world(t),pending='.pending-'+randomUUID();
+    await fs.mkdir(path.join(w.root,pending));
+    await fs.writeFile(path.join(w.root,pending,'part'),'x'.repeat(5000));
+    await fs.writeFile(path.join(w.ledger,randomUUID()+'.json'),record(pending,values));
+    assert.equal((await w.start({kept:{locks:0,temps:0,records:1,pendingBytes:5000}})).refusal,refusal,name);
+  }
+});
+
+test('the bytes of sub folders count, and a folder nested too deep refuses',async t=>{
+  const nested=async(depth,bytes)=>{
+    const w=await world(t),pending='.pending-'+randomUUID();
+    const folder=path.join(w.root,pending,...Array(depth).fill('sub'));
+    await fs.mkdir(folder,{recursive:true});
+    if(bytes)await fs.writeFile(path.join(folder,'part'),'x'.repeat(bytes));
+    await fs.writeFile(path.join(w.ledger,randomUUID()+'.json'),record(pending));
+    return w;
+  };
+  const kept=pendingBytes=>({locks:0,temps:0,records:1,pendingBytes});
+  for(const depth of [1,4])
+    assert.equal((await (await nested(depth,100)).start({kept:kept(100)})).refusal,null,'depth '+depth);
+  await refusedClean(await nested(1,100),{kept:kept(0)},'bytes in a sub folder');
+  await refusedClean(await nested(5,0),{kept:kept(0)},'five sub folders');
+});
+
+test('a pending folder above the bytes of its record refuses, also when the sum fits',async t=>{
+  const {w,at,kept}=await leftovers(t);
+  await fs.writeFile(path.join(w.root,at.pending,'part'),'x'.repeat(4097));
+  await refusedClean(w,{kept:{...kept,pendingBytes:4097}},'one byte above');
+});
+
+test('one count of kept that does not fit refuses before any process',async t=>{
+  const changes={'one lock less':{locks:0},'one lock more':{locks:2},'one temporary record less':{temps:0},
+    'one temporary record more':{temps:2},'one record less':{records:1},'one record more':{records:3},
+    'one byte less':{pendingBytes:99},'one byte more':{pendingBytes:101}};
+  for(const [name,change] of Object.entries(changes)){
+    const {w,kept}=await leftovers(t);
+    await refusedClean(w,{kept:{...kept,...change}},name);
+  }
+  // A kept of zeros names the number of records too.
+  const w=await world(t);
+  await fs.writeFile(path.join(w.ledger,randomUUID()+'.json'),record('.pending-'+randomUUID()));
+  await refusedClean(w,{kept:{locks:0,temps:0,records:0,pendingBytes:0}},'zeros');
+});
+
+test('without kept the rule stays: no leftover, and any number of records without bytes',async t=>{
+  const many=await world(t);
+  for(let n=0;n<5;n++)await fs.writeFile(path.join(many.ledger,randomUUID()+'.json'),record('.pending-'+randomUUID()));
+  assert.equal((await many.start()).refusal,null);
+  assert.equal((await many.start({kept:null})).refusal,null);
+  const cases={
+    'a lock folder of a crash':async w=>fs.mkdir(path.join(w.root,'.storage-lock.old-'+randomUUID())),
+    'a temporary record':async w=>fs.writeFile(path.join(w.ledger,randomUUID()+'.json.tmp'),'')
+  };
+  for(const [name,change] of Object.entries(cases)){
+    const w=await world(t);
+    await change(w);
+    await refusedClean(w,{},name);
+  }
+  const {w}=await leftovers(t);
+  await refusedClean(w,{},'all leftovers');
+});
+
+test('the end check compares the names of the leftovers, not only their number',async t=>{
+  const lockName=()=>'.storage-lock.new-'+randomUUID();
+  const cases={
+    'a kept lock folder gets another name':async(w,at)=>
+      fs.rename(path.join(w.root,at.lock),path.join(w.root,lockName())),
+    'a kept lock folder goes':async(w,at)=>fs.rmdir(path.join(w.root,at.lock)),
+    'a lock folder comes':async w=>fs.mkdir(path.join(w.root,lockName())),
+    'a held lock stays':async w=>fs.mkdir(path.join(w.root,'.storage-lock')),
+    'a kept temporary record gets another name':async(w,at)=>
+      fs.rename(path.join(w.ledger,at.temp),path.join(w.ledger,randomUUID()+'.json.tmp')),
+    'a kept temporary record goes':async(w,at)=>fs.rm(path.join(w.ledger,at.temp)),
+    'a kept pending folder goes':async(w,at)=>fs.rm(path.join(w.root,at.pending),{recursive:true})
+  };
+  for(const [name,change] of Object.entries(cases)){
+    let state;
+    const made=await leftovers(t,{steps:[{},{},{during:async()=>change(made.w,state)}]});
+    state=made.at;
+    const result=await made.w.start({kept:made.kept});
+    assert.deepEqual([result.refusal,result.exit,result.tries.length,result.storage.equal],
+      ['SMALL_RUN_START_LEFTOVER',3,3,false],name);
+  }
+});
+
+test('kept is closed: four whole numbers inside their limits',()=>{
+  const good={locks:1,temps:1,records:4,pendingBytes:268435456};
+  for(const value of [good,{locks:0,temps:0,records:0,pendingBytes:0},{...good,locks:2,temps:0},
+    {...good,locks:0,temps:2}])assert.equal(library.startCheckKept(value),value);
+  const bad={'null':null,'a list':[1,1,1,1],'a word':'kept','one key less':{locks:1,temps:1,records:4},
+    'one key more':{...good,other:0},'another key':{locks:1,temps:1,records:4,bytes:0},
+    'a text number':{...good,records:'1'},'a negative number':{...good,records:-1},
+    'a fraction':{...good,pendingBytes:1.5},'too many locks':{...good,locks:3,temps:0},
+    'too many temporary records':{...good,locks:0,temps:3},'too many records':{...good,records:5},
+    'too many bytes':{...good,pendingBytes:268435457},'locks and temporary records above 2':{...good,locks:2,temps:1}};
+  for(const [name,value] of Object.entries(bad))
+    assert.throws(()=>library.startCheckKept(value),{code:'SMALL_RUN_INPUT_INVALID'},name);
+});
+
 test('only a masked stub without a process is accepted as a unit',async t=>{
   const stub='robot-quant-old.service';
   const line=stub+' masked inactive dead '+stub+'\n';
@@ -393,10 +610,11 @@ test('a reservation without a release, another record name and a hanging end che
   assert.deepEqual([unreleased.refusal,unreleased.storage.equal,unreleased.tries[0].released],
     ['SMALL_RUN_START_LEFTOVER',true,false]);
   const pending='.pending-'+randomUUID();
-  const renamed=await world(t,{steps:[{during:async({ledger})=>{
+  // Only the known record gets another name. The record of the fake budget starts with the same digit here, so a
+  // looser match would take it too.
+  const renamed=await world(t,{recordName:()=>'0f'+randomUUID().slice(2),steps:[{during:async({ledger})=>{
     for(const name of await fs.readdir(ledger))
-      if(name==='known.json'||name.startsWith('0'))await fs.rename(path.join(ledger,name),
-        path.join(ledger,randomUUID()+'.json'));
+      if(name==='0'.repeat(8)+'.json')await fs.rename(path.join(ledger,name),path.join(ledger,randomUUID()+'.json'));
   }}]});
   await fs.mkdir(path.join(renamed.root,pending));
   await fs.writeFile(path.join(renamed.ledger,'0'.repeat(8)+'.json'),record(pending));
@@ -479,6 +697,22 @@ test('the program prints one line and refuses a wrong input or environment',asyn
   }
 });
 
+test('the program takes kept out of the input and refuses a wrong form of it',async()=>{
+  const plan={mode:'PLAN',request_key:'small-run-key-1',contract_hash:null,engine_hash:'b'.repeat(64),
+    template:{start_time:1,end_time:2,warmup_bars:3,budget:4,seed:5,source_hash:'a'.repeat(64),
+      input_lock_hash:'a'.repeat(64),contract_hash:null},
+    request:{start_time:1,end_time:2,warmup_bars:3,budget:4,seed:5,deadline_seconds:900}};
+  const good={locks:2,temps:0,records:1,pendingBytes:65536};
+  // The environment is checked after the input, so this refusal says that the input passed.
+  const cases=[[good,'SMALL_RUN_ENVIRONMENT'],[null,'SMALL_RUN_INPUT_INVALID'],[{},'SMALL_RUN_INPUT_INVALID'],
+    [{...good,locks:3},'SMALL_RUN_INPUT_INVALID'],[{...good,temps:1},'SMALL_RUN_INPUT_INVALID']];
+  for(const [kept,refusal] of cases){
+    const result=await program(SMALL_RUN_START_PROGRAM,JSON.stringify({...plan,kept}));
+    const output=JSON.parse(result.stdout);
+    assert.deepEqual([result.code,result.stderr,output.refusal,Object.keys(output)],[2,'',refusal,OUTPUT_KEYS]);
+  }
+});
+
 /** The program with stand-ins for the release and for the start test. body is the text of startSmallRun. */
 function stubbed(body,{programMs=240000,testHash=null}={}){
   const library=buildSmallRunStartProgram({testSourceHash:testHash}).slice(0,-SMALL_RUN_START_MAIN.length)
@@ -520,6 +754,23 @@ test('a signal, the time limit and a crash end the program with one line and exi
     const output=JSON.parse(result.stdout);
     assert.deepEqual([result.code,output.outcome,output.refusal,result.stderr],[3,'UNKNOWN',refusal,''],name);
     assert.deepEqual(Object.keys(output),OUTPUT_KEYS,name);
+  }
+});
+
+test('PLAN gets the input without kept, and the start test gets kept or null',async()=>{
+  const body="return {ok:true,outcome:'STARTED',refusal:null,why:null,exit:0,tries:[options.kept],storage:{},"+
+    'units:{},counts_equal:true};';
+  const text=stubbed(body).replace(SMALL_RUN_START_MAIN,[
+    'planSmallRun=async(input,deps,state)=>{',
+    " Object.assign(state.report,{ok:true,outcome:'PLANNED',input_keys:Object.keys(input)});",
+    ' return {report:state.report,held:{}};};',
+    SMALL_RUN_START_MAIN].join('\n'));
+  const kept={locks:1,temps:1,records:2,pendingBytes:100};
+  const keys=Object.keys(JSON.parse(PLAN_INPUT));
+  for(const [argument,expected] of [[PLAN_INPUT,null],[JSON.stringify({...JSON.parse(PLAN_INPUT),kept}),kept]]){
+    const result=await program(text,argument);
+    const output=JSON.parse(result.stdout);
+    assert.deepEqual([result.code,output.tries,output.plan.input_keys],[0,[expected],keys]);
   }
 });
 

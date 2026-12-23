@@ -108,7 +108,7 @@ jobs:
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
           exec node tools/small-run/rehearsal/run.mjs A
-      # GitHub keeps at most 10 notice annotations per step, so the 11 lines are published in two steps.
+      # GitHub keeps at most 10 notice annotations per step, so the 12 lines are published in two steps.
       - name: Publish the lines of stage A (1 to 10)
         if: always() && steps.stage_a.outcome != 'skipped'
         env:
@@ -116,7 +116,7 @@ jobs:
           PUBLISH_TO: '10'
         run: |
           f="$RUNNER_TEMP/rh/A.lines"
-          set -- RH_A_MAJORS:80 RH_A_STATUS:80 RH_A_RUNNER:80 RH_A_SOURCE:80 RH_A_PLAN:80 RH_A_S:400 RH_A_N:300 RH_A_C:300 RH_A_CLEAN:80 RH_A_REFUSE:80 RH_A_FAULT:900
+          set -- RH_A_MAJORS:80 RH_A_STATUS:80 RH_A_RUNNER:80 RH_A_SOURCE:80 RH_A_PLAN:80 RH_A_S:400 RH_A_N:300 RH_A_C:300 RH_A_CLEAN:80 RH_A_REFUSE:80 RH_A_KEPT:160 RH_A_FAULT:900
           if [ ! -f "$f" ] || [ "$(wc -l < "$f")" -ne "$#" ]; then
             echo "::error title=SMALL_RUN_REHEARSAL A::no sanitized summary"
             exit 1
@@ -132,14 +132,14 @@ jobs:
               exit 1
             fi
           done
-      - name: Publish the lines of stage A (11)
+      - name: Publish the lines of stage A (11 and 12)
         if: always() && steps.stage_a.outcome != 'skipped'
         env:
           PUBLISH_FROM: '11'
-          PUBLISH_TO: '11'
+          PUBLISH_TO: '12'
         run: |
           f="$RUNNER_TEMP/rh/A.lines"
-          set -- RH_A_MAJORS:80 RH_A_STATUS:80 RH_A_RUNNER:80 RH_A_SOURCE:80 RH_A_PLAN:80 RH_A_S:400 RH_A_N:300 RH_A_C:300 RH_A_CLEAN:80 RH_A_REFUSE:80 RH_A_FAULT:900
+          set -- RH_A_MAJORS:80 RH_A_STATUS:80 RH_A_RUNNER:80 RH_A_SOURCE:80 RH_A_PLAN:80 RH_A_S:400 RH_A_N:300 RH_A_C:300 RH_A_CLEAN:80 RH_A_REFUSE:80 RH_A_KEPT:160 RH_A_FAULT:900
           if [ ! -f "$f" ] || [ "$(wc -l < "$f")" -ne "$#" ]; then
             echo "::error title=SMALL_RUN_REHEARSAL A::no sanitized summary"
             exit 1

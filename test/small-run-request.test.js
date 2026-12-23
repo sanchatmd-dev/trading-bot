@@ -43,6 +43,8 @@ test('every other shape of the input is refused',()=>{
   assert.ok(checkSmallRunInput(plan()));
   const changes={
     'an extra key':value=>{value.extra=1;},
+    // Only the start test knows this key, and it takes it out before this check.
+    'the key of the start test':value=>{value.kept={locks:0,temps:0,records:0,pendingBytes:0};},
     'a private value':value=>{value.owner_id='x';},
     'a missing key':value=>{delete value.engine_hash;},
     'an unknown mode':value=>{value.mode='ENQUEUE';},
