@@ -7,12 +7,16 @@ import os from 'node:os';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {CODES,KEYS,STEPS_A,barValue,cleanValue,code,coldValue,faultValue,formatLines,judgeKept,judgeStart,keptValue,
-  majorsValue,planValue,refuseValue,runnerValue,slowestWarm,sourceValue,startFileFor,startValue,statusValue,tryGroup,
-  valuePattern} from '../tools/small-run/rehearsal/lines.mjs';
+import {CODES,KEYS,STEPS_A,STEPS_B,barValue,blockFigures,chunkFigures,cleanValue,code,coldValue,faultTry,faultValue,
+  formatLines,idleValue,jobFinal,jobValue,judgeIdle,judgeJob,judgeKept,judgeRows,judgeStart,judgeStop,judgeStore,
+  judgeSubmit,judgeWorker,judgeWrongUnit,keptValue,majorsValue,parseShow,planValue,readLimitMs,refuseValue,runnerValue,
+  slowestWarm,sourceValue,startFileFor,startValue,statusValue,stepsValue,stopTimeoutMs,stopValue,storeChanges,
+  storeValue,submitValue,timeValue,tryGroup,valuePattern,workerLogFacts,workerValue,
+  wrongUnitValue} from '../tools/small-run/rehearsal/lines.mjs';
 import {HEALTH_LIMITS,MARKER,capacityPolicy,deviceNumbers,diskDevice,environmentText,ioControls,keptArgument,
-  payloadProgram,planArgument,pythonPath,startHealthPage,storageNames,unitText,writeKeptLeftovers,writeStandIn,
-  writeStartFiles,writeWorldConfig} from '../tools/small-run/rehearsal/world.mjs';
+  modeArgument,payloadProgram,planArgument,pythonPath,startHealthPage,storageNames,unitText,writeKeptLeftovers,
+  writeStandIn,writeStartFiles,writeWorldConfig} from '../tools/small-run/rehearsal/world.mjs';
+import {tailText,unitWatch} from '../tools/small-run/rehearsal/stage-b.mjs';
 import {checkSmallRunInput} from '../tools/small-run/request.mjs';
 import {SMALL_RUN_START_LIBRARY} from '../tools/small-run/start-test-source.mjs';
 import {validateCapacityPolicy} from '../src/quant-research/capacity-contract.js';
@@ -241,15 +245,18 @@ test('the fault line names the step and holds only public characters',()=>{
   assert.ok(faultValue({step:'X',message:'z'.repeat(5000),log:Array(20).fill('q'.repeat(400))}).length<=900);
 });
 
-test('the workflow publishes exactly the keys of stage A, in two steps of at most ten lines',async()=>{
+test('the workflow publishes exactly the keys of stages A and B, in two steps of at most ten lines each',async()=>{
   const workflow=await text(WORKFLOW);
-  const expected=KEYS.A.map(([key,cap])=>key+':'+cap).join(' ');
+  const list=stage=>KEYS[stage].map(([key,cap])=>key+':'+cap).join(' ');
   const lists=[...workflow.matchAll(/^\s*set -- (RH_.*)$/gm)].map(match=>match[1]);
-  assert.deepEqual(lists,[expected,expected]);
+  assert.deepEqual(lists,[list('A'),list('A'),list('B'),list('B')]);
   const ranges=[...workflow.matchAll(/PUBLISH_FROM: '(\d+)'\n\s*PUBLISH_TO: '(\d+)'/g)]
     .map(match=>[Number(match[1]),Number(match[2])]);
-  assert.deepEqual(ranges,[[1,10],[11,KEYS.A.length]]);
+  assert.deepEqual(ranges,[[1,10],[11,KEYS.A.length],[1,10],[11,KEYS.B.length]]);
   for(const [from,to] of ranges)assert.ok(to-from+1<=10);
+  // Stage B runs only after a passed stage A, with its own limit inside the job limit.
+  assert.match(workflow,/id: stage_b\n        if: steps\.stage_a\.outcome == 'success'\n        timeout-minutes: 20\n/);
+  assert.match(workflow,/steps\.stage_b\.outcome == 'skipped'/);
   assert.ok(workflow.includes('grep -qE "^${k}=[A-Za-z0-9_.,:/<>-]{1,${c}}\\$"'));
   assert.ok(workflow.includes('::notice title=SMALL_RUN_REHEARSAL ${k}::${line}'));
 });
@@ -281,13 +288,14 @@ function drive(stage){
   });
 }
 
-test('stages B and C are not built yet',async()=>{
-  for(const stage of ['B','C'])
-    assert.deepEqual(await drive(stage),{status:1,stdout:'REHEARSAL NOT_BUILT\n',stderr:''});
+test('stage C is not built yet',async()=>{
+  assert.deepEqual(await drive('C'),{status:1,stdout:'REHEARSAL NOT_BUILT\n',stderr:''});
+  assert.deepEqual(await drive('D'),{status:1,stdout:'REHEARSAL USAGE run.mjs A|B\n',stderr:''});
 });
 
 test('the driver refuses another system than Linux',{skip:process.platform==='linux'},async()=>{
-  assert.deepEqual(await drive('A'),{status:1,stdout:'REHEARSAL REFUSED NOT_LINUX\n',stderr:''});
+  for(const stage of ['A','B'])
+    assert.deepEqual(await drive(stage),{status:1,stdout:'REHEARSAL REFUSED NOT_LINUX\n',stderr:''});
 });
 
 /** A sysfs view of one disk with one partition. */
@@ -411,4 +419,256 @@ test('the health page answers the product form and can be switched',async t=>{
   page.set(false);
   assert.deepEqual(await (await fetch(page.url)).json(),{ok:false,mode:'PAPER_ONLY'});
   assert.equal(page.asked(),2);
+});
+
+// Stage B.
+
+const RUN_ID='0a0b0c0d-1111-4222-8333-444455556666';
+const HASH64='a'.repeat(64);
+const chunkRows=()=>[{step_id:'prepare:dataset',next_bar:0,unit_name:null},
+  ...Array.from({length:21},(_,i)=>({step_id:'candidate:'+String(i).padStart(3,'0'),next_bar:4850,unit_name:null}))];
+const goodRows=(extra={})=>({job:{status:'NO_VALID_CANDIDATE',phase:'COMPLETE',evaluations:21},
+  found:{status:'SUCCEEDED',attempts:1,chunk_bars:1000},steps:21,chunks:chunkRows(),audit:{queued:1,prepared:1,finished:1},
+  launches:0,ledgers:0,unitMax:1,...extra});
+
+test('every line of stage B has NA for a value that was not reached',()=>{
+  assert.equal(wrongUnitValue(),'EXIT:NA,READY:NA,CODE:NA');
+  assert.equal(workerValue(),'READY:NA,LOCK:NA,ACTIVE:NA,KILL:NA,STOPSEC:NA,MS:NA');
+  assert.equal(idleValue(),'ACTIVE:NA,HEALTH:NA,UNITS:NA,REC:NA');
+  assert.equal(submitValue(),'S1:NA,S2:NA,OUT:NA,HASH:NA');
+  assert.equal(jobValue(),'STATUS:NA,PHASE:NA,FOUND:NA,ATT:NA');
+  assert.equal(stepsValue(),'EVAL:NA,STEPS:NA,CHUNKS:NA,CAND:NA,ROWBLOCKS:NA,UMAX:NA,AUDIT:NA/NA/NA,IO:NA/NA');
+  assert.equal(timeValue(),'JOB:NA,USED:NA,PER:NA,PLAN:NA,SUBMIT:NA,GAP:NA,FIRST:NA,SLOWEST:NA,BLOCKS:NA,MID:NA');
+  assert.equal(storeValue(),'DIRS:NA,ATR:NA,OTHER:NA,REC:NA,PEND:NA,LOCK:NA');
+  assert.equal(stopValue(),'MS:NA,STATE:NA,RESULT:NA,UNITS:NA,STORE:NA,SRC:NA');
+});
+
+test('the lines of stage B have their form and the longest values stay inside the limits',()=>{
+  const longest=CODES.reduce((a,b)=>a.length>=b.length?a:b);
+  const slow=refused('SMALL_RUN_START_BLOCK_SLOW');
+  const values={
+    RH_B_STATUS:statusValue({step:'WRONG_UNIT',result:longest,file:'C'},STEPS_B),
+    RH_B_WRONGUNIT:wrongUnitValue({exit:255,ready:true,named:false}),
+    RH_B_WORKER:workerValue({ready:true,lock:'NOT_ELIGIBLE_OWNER',state:'deactivating',killMode:'control-group',
+      stopMs:999999000,startMs:999999}),
+    RH_B_IDLE:idleValue({active:true,asked:9999,units:999,records:999}),
+    RH_B_SUBMIT:submitValue({first:slow,second:slow,outcome:'SUBMITTED',hashEqual:false}),
+    RH_B_JOB:jobValue({job:{status:'NO_VALID_CANDIDATE',phase:'SENSITIVITY'},found:{status:'SUCCEEDED',attempts:3}}),
+    RH_B_STEPS:stepsValue(goodRows({steps:99999,unitMax:99,audit:{queued:99,prepared:99,finished:99},launches:999,
+      ledgers:999})),
+    RH_B_TIME:timeValue({job:9999999,used:99999999,plan:120000,submit:120000,gap:999999,first:999999,
+      slowest:999999,blocks:99999,mid:999999}),
+    RH_B_STORE:storeValue({dirs:999,atr:999,other:999,records:999,pending:999,locks:999}),
+    RH_B_STOP:stopValue({ms:100000,state:'deactivating',result:'start-limit-hit',units:999,store:false,source:false}),
+    RH_B_FAULT:faultValue({step:'START_TWO',name:'Error',code:longest,message:'m '.repeat(900),
+      log:Array(7).fill('y '.repeat(500))})
+  };
+  assert.deepEqual(formatLines('B',values).invalid,[]);
+  assert.match(values.RH_B_STATUS,/^FAIL,WRONG_UNIT,[A-Z_]+,FILE:C$/);
+  assert.equal(statusValue({step:'DONE',result:'NONE',file:'S'},STEPS_B),'PASS,DONE,NONE,FILE:S');
+  // A step of stage A is not a step of stage B.
+  assert.match(statusValue({step:'START_COLD',result:'NONE'},STEPS_B),/^PASS,OTHER,/);
+  assert.equal(values.RH_B_SUBMIT,'S1:BLOCK,S2:BLOCK,OUT:SUBMITTED,HASH:NE');
+});
+
+test('a word outside its list is OTHER',()=>{
+  assert.equal(workerValue({lock:'/x y',state:'secret',killMode:'x',stopMs:90000}),
+    'READY:NA,LOCK:OTHER,ACTIVE:OTHER,KILL:OTHER,STOPSEC:90,MS:NA');
+  assert.equal(jobValue({job:{status:'x',phase:'y'},found:{status:'z'}}),'STATUS:OTHER,PHASE:OTHER,FOUND:OTHER,ATT:NA');
+  assert.equal(stopValue({state:'a b',result:'c d'}),'MS:NA,STATE:OTHER,RESULT:OTHER,UNITS:NA,STORE:NA,SRC:NA');
+  assert.match(submitValue({outcome:'PLAN?'}),/OUT:OTHER/);
+});
+
+test('the answers of systemctl show and the stop limit are read',()=>{
+  const shown=parseShow('LoadState=loaded\nActiveState=active\r\nKillMode=mixed\nTimeoutStopUSec=1min 30s\n\nX=a=b\n');
+  assert.deepEqual([shown.LoadState,shown.ActiveState,shown.KillMode,shown.TimeoutStopUSec,shown.X],
+    ['loaded','active','mixed','1min 30s','a=b']);
+  assert.deepEqual(parseShow(''),{});
+  assert.equal(stopTimeoutMs('1min 30s'),90000);
+  assert.equal(stopTimeoutMs('90s'),90000);
+  assert.equal(stopTimeoutMs('1h 500ms'),3600500);
+  for(const bad of ['infinity','',undefined,'90','1min30s'])assert.equal(stopTimeoutMs(bad),null,String(bad));
+});
+
+test('the log of the worker gives the ready line, the lock label and the refusal of its unit',()=>{
+  const good='Quant research storage lock at startup: NOT_NEEDED\r\nDedicated PostgreSQL Quant research worker started\r\n';
+  assert.deepEqual(workerLogFacts(good),{ready:true,lock:'NOT_NEEDED',refusedUnit:false});
+  const wrong="file:///x/quant-foundation-recovery.js:99\nError: QUANT_WORKER_UNIT_UNVERIFIED\n  code: 'QUANT_WORKER_UNIT_UNVERIFIED'\n";
+  assert.deepEqual(workerLogFacts(wrong),{ready:false,lock:null,refusedUnit:true});
+  // A part of a line is not the ready line.
+  assert.equal(workerLogFacts('not Dedicated PostgreSQL Quant research worker started').ready,false);
+});
+
+test('the wrong unit, the right worker and the idle time have their rules',()=>{
+  const wrong={state:'failed',exit:1,ready:false,named:true};
+  assert.equal(judgeWrongUnit(wrong),'NONE');
+  for(const change of [{state:'active'},{state:'activating'},{exit:0},{exit:NaN},{ready:true}])
+    assert.equal(judgeWrongUnit({...wrong,...change}),'WRONG_UNIT_STARTED');
+  assert.equal(judgeWrongUnit({...wrong,named:false}),'WRONG_UNIT_REASON');
+  const worker={ready:true,lock:'NOT_NEEDED',state:'active',killMode:'mixed',stopMs:90000};
+  assert.equal(judgeWorker(worker),'NONE');
+  assert.equal(judgeWorker({...worker,ready:false,state:'failed'}),'WORKER_START_FAILED');
+  assert.equal(judgeWorker({...worker,ready:false}),'WORKER_NOT_READY');
+  assert.equal(judgeWorker({...worker,lock:'ADOPTED'}),'WORKER_LOCK_WRONG');
+  for(const change of [{killMode:'control-group'},{stopMs:30000},{stopMs:null},{state:'failed'}])
+    assert.equal(judgeWorker({...worker,...change}),'WORKER_UNIT_WRONG');
+  const idle={active:true,asked:20,units:0,records:0};
+  assert.equal(judgeIdle(idle),'NONE');
+  assert.equal(judgeIdle({...idle,active:false}),'WORKER_DIED');
+  for(const change of [{asked:0},{units:1},{records:1}])assert.equal(judgeIdle({...idle,...change}),'IDLE_FAILED');
+});
+
+test('SUBMIT must store a new job with the hash of PLAN and the job is final with both rows',()=>{
+  const report={outcome:'SUBMITTED',contract_hash:HASH64,run_id:RUN_ID,refusal:null};
+  const run=(value,exit,extra={})=>({report:value,exit,timedOut:false,...extra});
+  assert.equal(judgeSubmit(run(report,0),HASH64),'NONE');
+  assert.equal(judgeSubmit(run({...report,outcome:'EXISTING'},0),HASH64),'SUBMIT_FAILED');
+  assert.equal(judgeSubmit(run(report,0),'b'.repeat(64)),'SUBMIT_FAILED');
+  assert.equal(judgeSubmit(run({...report,outcome:'REFUSED',refusal:'SMALL_RUN_NOT_IDLE'},2),HASH64),
+    'SMALL_RUN_NOT_IDLE');
+  assert.equal(judgeSubmit(run(null,3),HASH64),'NO_OUTPUT');
+  assert.equal(judgeSubmit(run(report,0,{timedOut:true}),HASH64),'PROGRAM_TIMEOUT');
+  assert.equal(jobFinal({job_status:'NO_VALID_CANDIDATE',foundation_status:'SUCCEEDED'}),true);
+  assert.equal(jobFinal({job_status:'FAILED',foundation_status:'CANCELLED'}),true);
+  for(const open of [{job_status:'RUNNING',foundation_status:'RUNNING'},{job_status:'QUEUED',foundation_status:'QUEUED'},
+    {job_status:'FAILED',foundation_status:'STOPPING'},undefined])assert.equal(jobFinal(open),false);
+});
+
+test('the rows of the job pass only with 21 candidates of 5 blocks and never two units at once',()=>{
+  assert.equal(judgeJob(goodRows()),'NONE');
+  for(const rows of [goodRows({job:{status:'FAILED',phase:'COMPLETE'}}),goodRows({found:{status:'CANCELLED',attempts:1}}),
+    goodRows({found:{status:'SUCCEEDED',attempts:2}}),goodRows({job:{status:'NO_VALID_CANDIDATE',phase:'CANDIDATE'}}),
+    {job:undefined,found:undefined}])assert.equal(judgeJob(rows),'JOB_NOT_PASSED');
+  assert.deepEqual(chunkFigures(chunkRows()),{chunks:22,candidates:21,finished:21});
+  assert.equal(judgeRows(goodRows()),'NONE');
+  assert.equal(stepsValue(goodRows()),
+    'EVAL:21,STEPS:21,CHUNKS:22,CAND:21,ROWBLOCKS:105,UMAX:1,AUDIT:1/1/1,IO:0/0');
+  assert.equal(judgeRows(goodRows({unitMax:2})),'UNITS_TWO');
+  // A watch that never saw a unit with a process does not prove "never two at once".
+  for(const unitMax of [0,undefined])assert.equal(judgeRows(goodRows({unitMax})),'MEASUREMENT_MISSING');
+  // The number of blocks follows the stored block size, and the watch cannot see more units than blocks.
+  const smaller={status:'SUCCEEDED',attempts:1,chunk_bars:500};
+  assert.match(stepsValue(goodRows({found:smaller})),/,ROWBLOCKS:210,/);
+  assert.match(stepsValue(goodRows({found:{status:'SUCCEEDED',attempts:1}})),/,ROWBLOCKS:NA,/);
+  assert.equal(judgeRows(goodRows({found:smaller})),'ROWS_WRONG');
+  assert.equal(judgeRows(goodRows({watched:104})),'NONE');
+  assert.equal(judgeRows(goodRows({watched:106})),'ROWS_WRONG');
+  const short=chunkRows(),held=chunkRows();
+  short[5].next_bar=4000;held[5].unit_name='robot-quant-x.service';
+  for(const change of [{chunks:short},{chunks:held},{chunks:chunkRows().slice(1)},{steps:20},{launches:1},{ledgers:1},
+    {audit:{queued:1,prepared:0,finished:1}},{job:{evaluations:22}}])
+    assert.equal(judgeRows(goodRows(change)),'ROWS_WRONG',JSON.stringify(Object.keys(change)));
+});
+
+test('the block times come from the unit watch: gap, first, slowest and the number of blocks',()=>{
+  const job='robot-quant-'+RUN_ID+'-1234abcd-tok.service';
+  const units=[{name:'robot-quant-starttest-old.service',from:100,to:200},
+    {name:'robot-quant-starttest-new.service',from:1000,to:1600},
+    {name:job,from:5000,to:5700},{name:job,from:6000,to:8000},
+    {name:'robot-quant-other.service',from:5000,to:9000},{name:job,from:8200,to:null}];
+  assert.deepEqual(blockFigures(units,{runId:RUN_ID,since:900}),
+    {gap:3400,first:700,mid:1350,slowest:2000,blocks:3});
+  // The median of an odd number of finished units is the middle one, by its size and not by its order.
+  assert.equal(blockFigures([...units,{name:job,from:9000,to:9900}],{runId:RUN_ID,since:900}).mid,900);
+  // Without a try of the last start test there is no gap; without a job unit there is nothing.
+  assert.equal(blockFigures(units,{runId:RUN_ID,since:2000}).gap,null);
+  assert.deepEqual(blockFigures([],{runId:RUN_ID,since:0}),{gap:null,first:null,mid:null,slowest:null,blocks:0});
+  assert.equal(
+    timeValue({job:200000,used:105000,plan:900,submit:800,gap:3400,first:700,slowest:2000,blocks:105,mid:650}),
+    'JOB:200000,USED:105000,PER:1000,PLAN:900,SUBMIT:800,GAP:3400,FIRST:700,SLOWEST:2000,BLOCKS:105,MID:650');
+});
+
+test('the fault line of a start test shows the values of a good try and the words of a bad one',()=>{
+  assert.equal(faultTry(entry(2,{write_bytes:null})),'2:OK:900:400:2100:1500:700:15360:1:NA');
+  assert.equal(faultTry(entry(3)),'3:OK:900:400:2100:1500:700:15360:1:8192');
+  assert.equal(faultTry({n:1,ok:false,code:'QUANT_IO_GATE_FAILED',phase:'monitor',cause:'gate_timeout'}),
+    '1:QUANT_IO_GATE_FAILED:monitor:gate_timeout');
+});
+
+test('one READ does not run far past the end of the wait for the job',()=>{
+  assert.deepEqual([readLimitMs(200000,0),readLimitMs(20000,0),readLimitMs(1000,0),readLimitMs(0,9000)],
+    [70000,20000,5000,5000]);
+});
+
+test('the storage folder gains one data set folder and one ATR file and nothing else',()=>{
+  const names=(list,records=[])=>JSON.stringify({names:list,records});
+  const added=[HASH64,'atr14-'+HASH64+'.json'];
+  const good=storeChanges(names([]),names(added));
+  assert.deepEqual(good,{dirs:1,atr:1,other:0,records:0,pending:0,locks:0});
+  assert.equal(judgeStore(good),'NONE');
+  assert.equal(storeValue(good),'DIRS:1,ATR:1,OTHER:0,REC:0,PEND:0,LOCK:0');
+  for(const after of [names([HASH64]),names([...added,'x']),names(added,['r.json']),names([...added,'.pending-a']),
+    names([...added,'.storage-lock'])])assert.equal(judgeStore(storeChanges(names([]),after)),'STORE_WRONG',after);
+  assert.equal(storeChanges(names(['gone']),names(added)).other,1);
+});
+
+test('the stop of the worker must be clean and inside 90 s',()=>{
+  const stop={ms:4000,state:'inactive',result:'success',units:0,store:true,source:true};
+  assert.equal(judgeStop(stop),'NONE');
+  assert.equal(stopValue(stop),'MS:4000,STATE:inactive,RESULT:success,UNITS:0,STORE:EQ,SRC:EQ');
+  for(const change of [{ms:90001},{state:'failed'},{result:'timeout'},{ms:NaN}])
+    assert.equal(judgeStop({...stop,...change}),'STOP_FAILED');
+  assert.equal(judgeStop({...stop,units:1}),'UNITS_LEFT');
+  assert.equal(judgeStop({...stop,store:false}),'STORE_CHANGED');
+});
+
+test('every code of the rules and of stage B is a listed code, and every step name is listed',async()=>{
+  const driver=await text('tools/small-run/rehearsal/stage-b.mjs'),lines=await text('tools/small-run/rehearsal/lines.mjs');
+  const names=[...driver.matchAll(/(?:failure|must)\('([A-Z0-9_]+)'/g)].map(match=>match[1]);
+  assert.ok(names.length>=10);
+  for(const name of names)assert.ok(CODES.includes(name),name);
+  const rules=lines.slice(lines.indexOf('// Stage B: the worker unit'));
+  for(const [name] of rules.matchAll(/(?<=')(?:WRONG|WORKER|IDLE|JOB|ROWS|UNITS|STORE|STOP|SUBMIT)_[A-Z_]+(?=')/g))
+    assert.ok(CODES.includes(name),name);
+  const begun=[...driver.matchAll(/begin\('([A-Z0-9_]+)'\)/g)].map(match=>match[1]);
+  // The order of the evening: start test, worker, idle time, start test again, SUBMIT, wait.
+  assert.deepEqual(begun,STEPS_B.slice(1,-1));
+});
+
+test('the argument of SUBMIT and READ belongs to the request of PLAN',()=>{
+  const plan=planArgument({engineHash:'b'.repeat(64),sourceHash:'c'.repeat(64),lockHash:'d'.repeat(64)},
+    'rehearsal-key-1');
+  const submit=checkSmallRunInput(JSON.parse(modeArgument(plan,'SUBMIT',HASH64)));
+  assert.deepEqual(submit,{...JSON.parse(plan),mode:'SUBMIT',contract_hash:HASH64});
+  assert.deepEqual(JSON.parse(modeArgument(plan,'READ',HASH64)),
+    {mode:'READ',request_key:'rehearsal-key-1',contract_hash:HASH64});
+});
+
+test('the unit watch sees each block as its own unit and counts only units with a process',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'small-run-watch-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  let clock=0;
+  const watch=unitWatch({root,now:()=>clock});
+  const unit=async(name,populated)=>{
+    const folder=path.join(root,'app.slice',name);
+    await fs.mkdir(folder,{recursive:true});
+    await fs.writeFile(path.join(folder,'cgroup.events'),'populated '+populated+'\nfrozen 0\n');
+    return folder;
+  };
+  await unit('quant-rehearsal-worker.service',1);
+  const first=await unit('robot-quant-a.service',1),stub=await unit('robot-quant-b.service',0);
+  clock=100;await watch.tick();
+  await fs.rm(first,{recursive:true});
+  clock=800;await watch.tick();
+  assert.deepEqual(watch.units().map(item=>[item.name,item.from,item.to]).sort(),
+    [['robot-quant-a.service',100,800],['robot-quant-b.service',100,null]]);
+  assert.equal(watch.peak(),1);
+  await fs.writeFile(path.join(stub,'cgroup.events'),'populated 1\n');
+  await unit('robot-quant-c.service',1);
+  clock=900;await watch.tick();
+  assert.equal(watch.peak(),2);
+  watch.reset();
+  assert.equal(watch.peak(),0);
+  watch.start();
+  await watch.stop();
+});
+
+test('the end of a log is read and a missing log is empty',async t=>{
+  const folder=await fs.mkdtemp(path.join(os.tmpdir(),'small-run-log-'));
+  t.after(()=>fs.rm(folder,{recursive:true,force:true}));
+  const file=path.join(folder,'worker.log');
+  assert.equal(tailText(file),'');
+  await fs.writeFile(file,'0123456789');
+  assert.equal(tailText(file),'0123456789');
+  assert.equal(tailText(file,4),'6789');
 });

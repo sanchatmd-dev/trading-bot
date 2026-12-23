@@ -2,10 +2,11 @@
 // Design: docs/design/small-research-run/linux-rehearsal.md, section 6. Nothing here is a permission.
 //
 //   node tools/small-run/rehearsal/run.mjs A
+//   node tools/small-run/rehearsal/run.mjs B     (after A passed; its steps are in stage-b.mjs)
 //
 // It runs on a disposable Linux machine only. It prints step names and fixed codes, keeps the output of its
-// child processes in files under RUNNER_TEMP, and writes the result lines to RUNNER_TEMP/rh/A.lines after
-// every step. The line file is written also when a step fails or the driver is stopped. Exit 0 means PASS.
+// child processes in files under RUNNER_TEMP, and writes the result lines to RUNNER_TEMP/rh/A.lines or B.lines
+// after every step. The line file is written also when a step fails or the driver is stopped. Exit 0 means PASS.
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import fs from 'node:fs';
@@ -355,7 +356,11 @@ async function stageA(env){
 }
 
 const stage=process.argv[2];
-if(stage==='B'||stage==='C'){say('NOT_BUILT');process.exitCode=1;}
-else if(stage!=='A'){say('USAGE run.mjs A');process.exitCode=1;}
+if(stage==='C'){say('NOT_BUILT');process.exitCode=1;}
+else if(stage!=='A'&&stage!=='B'){say('USAGE run.mjs A|B');process.exitCode=1;}
 else if(process.platform!=='linux'){say('REFUSED NOT_LINUX');process.exitCode=1;}
-else await stageA(process.env);
+else if(stage==='A')await stageA(process.env);
+else{
+ const {stageB}=await import('./stage-b.mjs');
+ await stageB(process.env,{run,must,checkSource,sourceClean,requireSource,researchUnits,say,failure,children});
+}

@@ -1,6 +1,6 @@
 # Linux rehearsal of the small research run
 
-Status: **Draft. Nothing here is a permission.** Packages 3 and 4 of the plan. Stage A is written, and stages B and C are not written yet. Stage A has run on a runner and passed (2026-12-23). The case with leftovers in the storage folder was added after that run and has not run on a runner yet. The first block of a cold start took about 27 s of the 30 s limit. Later starts are far faster. So the start test makes its tries before a job is submitted. No server is used.
+Status: **Draft. Nothing here is a permission.** Packages 3 and 4 of the plan. Stages A and B are written, and stage C is not written yet. Stage A has run on a runner and passed, also with leftovers in the storage folder (2026-12-23). Stage B has not run on a runner yet. The first block of a cold start took about 27 s of the 30 s limit. Later starts are far faster. So the start test makes its tries before a job is submitted. No server is used.
 
 Short names: P2 = the source of release `e579635`, unchanged. Code places are paths in P2. S5 = [checkpoint of 2 October](../../STAGING_STEP5_CHECKPOINT_2026-10-02.md). A **block** is up to 1,000 bars in one Python process. The **start test** runs the first block three times and stores nothing.
 
@@ -91,6 +91,8 @@ The outer limit is at least 320 s. After a signal the caller waits at least 60 s
 
 **An important detail.** The product gate opens when the kernel shows read and write counters in the disk line of the unit. With files in memory this line comes from the ready file. With a cold file cache the first disk read may already make this line. So a cold start may pass the gate and still be slow later. This is read from the code (`process-supervisor.js:262-281`). Stage A on a runner (2026-12-23, passed) measured about 27 s of the 30 s limit for the first block of a cold start. Later starts are far faster. So the start test makes its tries before a job is submitted. The test records both the ready time and the first moment with a disk counter line.
 
+Stage B runs the start test also with the worker already up and idle, directly before SUBMIT, so that the files are still warm when the job starts. The release allows this: both hold the maintenance lock as shared (`src/postgres/db.js:111-123`), an idle worker has no research unit and no storage record, and PLAN repeats its lock tries while the worker holds the scheduler row. Stage B then measures how long it takes from the last try to the first block of the job, and how long the first block, the median block and the slowest block are.
+
 ## 5. Start file
 
 P2 starts `<python> -m robot_quant.research_chunk` with `PYTHONPATH=<release>/quant_lab/src:<release>` in the release folder (`process-supervisor.js:119-121`). The unit does not get the settings of the worker. The packages lie in another folder, so a small start file is needed. It accepts only this one module and this one release path, adds the package folder, switches off the writing of Python cache files, and then becomes the pinned Python program. It takes no path and no code setting from outside, and another call ends with exit 64. The same function writes the file for the runner and for the server; only the values differ.
@@ -104,7 +106,7 @@ Each stage gives a result alone. A later stage runs only when A has passed.
 | Stage | Content | Passes when |
 | --- | --- | --- |
 | **A** | disk limits for user units; PLAN alone and before each start test; start test with three start files: as planned (S), no cache at all (N), full cache (C), and once more with S after the file cache is dropped; wrong calls of the start file; leftovers in the storage folder (below) | each process ends by the rule of section 4, equal contract hash, nothing left, source unchanged, and every value of the warm tries of S was measured. The time bars are shown, but a missed bar does not fail the stage, except in the case with leftovers |
-| **B** | wrong unit is refused; right worker starts; 20 s idle; SUBMIT; whole job; stop | job `NO_VALID_CANDIDATE`, foundation row `SUCCEEDED`, one attempt, 21 candidates, 105 blocks, never two units at once, one new data set folder, one new ATR file, no record, no pending file, worker stopped in 90 s |
+| **B** | PLAN and start test; wrong unit is refused; right worker starts; 20 s idle; start test again; SUBMIT; whole job; stop | job `NO_VALID_CANDIDATE`, foundation row `SUCCEEDED`, one attempt, 21 candidates, 105 blocks, never two units at once, one new data set folder, one new ATR file, no record, no pending file, worker stopped in 90 s, and the gap, the first block and the slowest block were measured |
 | **C** | health pause and restart from the last block; CANCEL; worker stop inside a block; wrong disk; late start; stop proof that fails | each case ends in the state that P2 describes, and the leftovers are exactly those of section 4 |
 
 In stage A the run with S decides. For N, C and the run with a dropped file cache, a missed ready gate or a proven time limit is a measurement and does not fail the stage. A run that ends in an unknown state always fails the stage, and no further process starts.
@@ -120,6 +122,10 @@ If the start test with S fails and the code does not say what the evaluator did,
 Stages B and C use the start file S. If the slowest warm block of S in stage A is above 5,000 ms, they use C.
 
 Flat bars make no trade, so "no valid candidate" is certain and the number of blocks is fixed: 21 candidates with 5 blocks each.
+
+Stage B has its own world, and its steps are in `tools/small-run/rehearsal/stage-b.mjs`. The order is the order of the run on the server ([README.md](README.md), section 4.1), with one more start test directly before SUBMIT. The release holds no unit file of the research worker, so the driver writes one as a user unit: `KillMode=mixed` and `TimeoutStopSec=90` as the worker checks them at start (`src/postgres/quant-foundation-recovery.js:87-101`), `Restart=no` as in item 9 of the [staging packet of 1 October](../../PF2_STAGING_ACCEPTANCE_PACKET_2026-10-01.md), and the disk limits of the worker itself. The wrong unit is the same unit with `KillMode=control-group`: it must end with an exit other than 0, without the ready line, and its log must name `QUANT_WORKER_UNIT_UNVERIFIED`.
+
+The database stores no time for a block, so the block times come from a watch on the control groups of the research units, about every 100 ms. Each block gets its own control group, also when the worker uses one unit name for the blocks of a candidate. A time is from the first moment that saw the group to the first moment without it, so it is the time the unit was loaded, with an error of about one interval. It is a little shorter than `block_ms` of the start test, so do not compare the two directly. The same watch counts how many units had a process at once. The rows of the database and the stored block size give the number of blocks: 21 candidates that reached bar 4,850, five blocks each at 1,000 bars. `BLOCKS` in the time line is only what the watch saw. The stage fails if the watch saw more units than 105 (`ROWS_WRONG`) or never saw a unit with a process (`MEASUREMENT_MISSING`).
 
 Stage C uses two test files: a start file that waits four seconds, and a `systemctl` program that refuses the stop questions. They show the refusal codes. They do not show how often such a fault happens.
 
@@ -137,6 +143,7 @@ The storage folder must lie on a real disk with ext4, because only some file sys
 | Bytes read by a cold first block. Divided by 512 KiB per second this gives a lower limit for the disk time on the server too, if the same files are cold | "The server cache is cold" or "is warm" |
 | S minus C = gain of the cache package on this machine. N minus C is only the upper limit. The October cache used hash-checked files; C uses time-checked files, so C is slightly faster | A direct comparison with the October times: other release, other files, other CPU |
 | If 2 x CPU seconds + 0.5 s is above 3.0 s on the runner: build the cache package now | If it is below 3.0 s: a promise that the server passes |
+| `GAP`, `FIRST`, `MID` and `SLOWEST` of stage B: how soon the job reached its first block after a warm start test, and whether its first block was as fast as the median block | That files stay warm for the same time on the server, which has other load and less free memory |
 
 October, for orientation only: the imports took 990 and 1,060 ms with a cache under the CPU limit, about 1.5 s of CPU without a cache, and the job of the older release took 200.7 s (S5). There is no common measured program, so there is no conversion factor. **The start test on the server decides.**
 
@@ -165,6 +172,24 @@ Lines of stage A:
 | `RH_A_FAULT` | `none`, or the step, the error name, the code, the message and the last telling lines of the error log, cleaned to the small set of characters and cut at 900. It comes from the runner with synthetic data, and it can name paths of the runner |
 
 The step names are `START`, `RUNNER`, `SOURCE`, `PYTHON`, `WORLD`, `PLAN`, `START_S`, `START_N`, `START_C`, `START_COLD`, `REFUSE`, `KEPT`, `END`, `CLEANUP` and `DONE`. A failure before the driver starts is named in an annotation of the setup step.
+
+Lines of stage B. All times are in milliseconds.
+
+| Key | Content |
+| --- | --- |
+| `RH_B_STATUS` | `PASS` or `FAIL`, the step, the code and the start file (`FILE:S` or `FILE:C`) |
+| `RH_B_WRONGUNIT` | exit of the wrong unit, whether the ready line came, and whether the log names the unit check |
+| `RH_B_WORKER` | ready line, label of the storage lock at start, unit state, stop mode, stop limit in seconds, and the time from start to the ready line |
+| `RH_B_IDLE` | after 20 s: still active, requests to the health page, research units, storage records |
+| `RH_B_SUBMIT` | time bar of the first and of the second start test (`OK`, `READY`, `BLOCK`), outcome of SUBMIT, and whether its contract hash is that of PLAN |
+| `RH_B_JOB` | job state, phase, foundation state and attempts |
+| `RH_B_STEPS` | evaluations started, finished steps, chunk rows, candidate rows, blocks by the rows and the stored block size, most units at once, audit events queued, prepared and finished, I/O launch and ledger rows |
+| `RH_B_TIME` | job from stored to ended, used runtime, runtime divided by blocks (with the preparation of the data set), PLAN, SUBMIT, gap from the last start test unit to the first job unit, first block, slowest block, blocks seen by the watch, and the median block |
+| `RH_B_STORE` | new data set folders, new ATR files, other changes of names, records, pending entries and lock names |
+| `RH_B_STOP` | time of the stop, unit state and result, research units, and whether storage names and source are unchanged |
+| `RH_B_FAULT` | as `RH_A_FAULT`, with lines of the worker log and, for a fault of the start test or of the job, of the evaluator outside a unit. For the start test the message holds each try: a good one as in `RH_A_S` with the written bytes after it |
+
+The step names are `START`, `SOURCE`, `WORLD`, `PLAN`, `START_ONE`, `WRONG_UNIT`, `WORKER`, `IDLE`, `START_TWO`, `SUBMIT`, `WAIT`, `DATABASE`, `STORAGE`, `STOP`, `END`, `CLEANUP` and `DONE`. The workflow runs stage B only after a passed stage A.
 
 ## 10. Not covered
 

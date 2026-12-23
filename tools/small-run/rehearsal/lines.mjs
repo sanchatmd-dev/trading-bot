@@ -22,6 +22,10 @@ export const KEYS=Object.freeze({
 export const STEPS_A=Object.freeze(['START','RUNNER','SOURCE','PYTHON','WORLD','PLAN','START_S','START_N','START_C',
  'START_COLD','REFUSE','KEPT','END','CLEANUP','DONE']);
 
+/** The fixed step names of stage B, in their order. */
+export const STEPS_B=Object.freeze(['START','SOURCE','WORLD','PLAN','START_ONE','WRONG_UNIT','WORKER','IDLE',
+ 'START_TWO','SUBMIT','WAIT','DATABASE','STORAGE','STOP','END','CLEANUP','DONE']);
+
 /** Every code that a line may hold. Another code is written as OTHER. */
 export const CODES=Object.freeze([
  // the driver
@@ -31,6 +35,13 @@ export const CODES=Object.freeze([
  'PLAN_FAILED','HASH_DIFFERS','DROP_FAILED','REFUSE_WRONG_EXIT','STORE_CHANGED','UNITS_LEFT','UNIT_LIST_FAILED',
  'ROWS_CHANGED','MEASUREMENT_MISSING','KEPT_NOT_REFUSED',
  'CACHE_N_NOT_EMPTY','CLEANUP_FAILED','LINE_INVALID','DRIVER_TIME_LIMIT',
+ // stage B
+ 'START_FILE_MISSING','WRONG_UNIT_STARTED','WRONG_UNIT_REASON','WORKER_START_FAILED','WORKER_NOT_READY',
+ 'WORKER_LOCK_WRONG','WORKER_UNIT_WRONG','WORKER_DIED','IDLE_FAILED','SUBMIT_FAILED','READ_FAILED','JOB_TIMEOUT',
+ 'JOB_NOT_PASSED','ROWS_WRONG','UNITS_TWO','STORE_WRONG','STOP_FAILED',
+ // SUBMIT and READ
+ 'SMALL_RUN_KEY_AMBIGUOUS','SMALL_RUN_NOT_STORED','SMALL_RUN_OUTCOME_UNKNOWN','SMALL_RUN_JOB_NOT_FOUND',
+ 'IDEMPOTENCY_CONFLICT',
  // the start test
  'SMALL_RUN_START_ENVIRONMENT','SMALL_RUN_START_NOT_CLEAN','SMALL_RUN_START_RESPONSE','SMALL_RUN_START_READY_SLOW',
  'SMALL_RUN_START_BLOCK_SLOW','SMALL_RUN_START_STORAGE','SMALL_RUN_START_GATE','SMALL_RUN_START_PROCESS',
@@ -76,8 +87,8 @@ export function formatLines(stage,values){
  return {text:lines.join('\n')+'\n',invalid};
 }
 
-export const statusValue=({step,result,file=null})=>
- [result==='NONE'?'PASS':'FAIL',STEPS_A.includes(step)?step:'OTHER',code(result),'FILE:'+(file??'NA')].join(',');
+export const statusValue=({step,result,file=null},steps=STEPS_A)=>
+ [result==='NONE'?'PASS':'FAIL',steps.includes(step)?step:'OTHER',code(result),'FILE:'+(file??'NA')].join(',');
 
 export const majorsValue=({node,systemd,python,pg,kernel}={})=>
  'NODE:'+major(node)+',SYSTEMD:'+major(systemd)+',PY:'+major(python)+',PG:'+major(pg)+',KERNEL:'+major(kernel);
@@ -99,6 +110,12 @@ export const planValue=({plans,hashEqual,countsEqual,bars}={})=>
 export const tryGroup=(n,entry)=>[whole(n),entry.ok?'OK':code(entry.code),whole(entry.ready_ms),whole(entry.row_ms),
  whole(entry.block_ms),whole(entry.cpu_ms),whole(entry.throttled_ms),kib(entry.read_bytes),whole(entry.processes)]
  .join(':');
+
+/** One try of the start test in a fault line of stage B: the values of a good try, with the written bytes at the
+ * end because the result lines do not hold them, else the words that say why the try ended.
+ */
+export const faultTry=entry=>entry.ok?tryGroup(entry.n,entry)+':'+whole(entry.write_bytes):
+ [entry.n,entry.code,entry.phase,entry.cause].join(':');
 
 const SLOW_WORDS={SMALL_RUN_START_READY_SLOW:'READY',SMALL_RUN_START_BLOCK_SLOW:'BLOCK'};
 /** Whether the start test itself met its two time bars: OK, or the bar it refused for. */
@@ -189,4 +206,181 @@ export function faultValue({step,name,code:errorCode,message,log=[]}){
  const tail=log.slice(0,7).map(line=>String(line).slice(0,150));
  return cleanFault([`step_${step??'none'}`,name??'none',errorCode??'none',String(message??'').slice(0,300),
   ...(tail.length?['log',...tail]:[])].join(','),900);
+}
+
+// Stage B: the worker unit and one whole job. The names of the release below are read from its source.
+const WORKER_READY_LINE='Dedicated PostgreSQL Quant research worker started'; // quant-research-main.js:101
+const LOCK_LINE=/^Quant research storage lock at startup: ([A-Z_]+)$/m; // quant-research-main.js:71
+const WRONG_UNIT_CODE='QUANT_WORKER_UNIT_UNVERIFIED'; // quant-foundation-recovery.js:97-99
+// storage-budget.js:19
+const LOCK_LABELS=['NOT_NEEDED','ADOPTED','NOT_ELIGIBLE_FORM','NOT_ELIGIBLE_OWNER','OWNER_ALIVE','OWNER_UNKNOWN',
+ 'TOKEN_CHANGED','FAILED'];
+const UNIT_STATES=['active','inactive','failed','activating','deactivating','reloading'];
+const KILL_MODES=['mixed','control-group','process','none'];
+const UNIT_RESULTS=['success','exit-code','signal','timeout','core-dump','watchdog','resources','start-limit-hit',
+ 'oom-kill','protocol'];
+const JOB_STATES=['QUEUED','RUNNING','SUCCEEDED','NO_VALID_CANDIDATE','FAILED','CANCELLED','TIMED_OUT']; // TERMINAL
+const FOUNDATION_STATES=['QUEUED','RUNNING','PAUSED','STOPPING','CANCELLED','SUCCEEDED'];
+const PHASES=['CANDIDATES','PREPARE','CANDIDATE','SENSITIVITY','STRESS','HOLDOUT','COMPLETE'];
+const OUTCOMES=['SUBMITTED','EXISTING','REFUSED','UNKNOWN'];
+/** 3,250 warm-up bars, 1,200 search and 400 validation bars (request sheet, section 1). */
+export const CANDIDATE_END_BAR=4850;
+export const CANDIDATES=21;
+/** A candidate is computed in blocks of at most 1,000 bars. */
+export const BLOCKS_PER_CANDIDATE=5;
+export const STOP_LIMIT_MS=90000;
+
+const word=(list,value)=>value===null||value===undefined?'NA':list.includes(value)?value:'OTHER';
+
+/** The lines of `systemctl show` as an object (quant-foundation-recovery.js:32). */
+export const parseShow=text=>Object.fromEntries(String(text).split(/\r?\n/).filter(line=>line.includes('='))
+ .map(line=>{const at=line.indexOf('=');return [line.slice(0,at),line.slice(at+1)];}));
+
+/** A time span of systemd such as "1min 30s" in ms, or null (the rule of parseQuantStopTimeout). */
+export function stopTimeoutMs(value){
+ if(typeof value!=='string'||!/^\d+(?:us|ms|s|min|h)(?: \d+(?:us|ms|s|min|h))*$/.test(value))return null;
+ const scales={us:0.001,ms:1,s:1000,min:60000,h:3600000};
+ return value.split(' ').reduce((sum,part)=>{const [,n,unit]=part.match(/^(\d+)(us|ms|s|min|h)$/);
+  return sum+Number(n)*scales[unit];},0);
+}
+
+/** What the log of the worker says: the ready line, the storage lock at start and the refusal of its unit. */
+export function workerLogFacts(text){
+ const lines=String(text).split(/\r?\n/);
+ return {ready:lines.includes(WORKER_READY_LINE),lock:String(text).replace(/\r/g,'').match(LOCK_LINE)?.[1]??null,
+  refusedUnit:String(text).includes(WRONG_UNIT_CODE)};
+}
+
+export const wrongUnitValue=({exit,ready,named}={})=>'EXIT:'+whole(exit)+',READY:'+flag(ready)+',CODE:'+flag(named);
+/** The wrong unit must end failed with a non-zero exit, without the ready line, and name the unit check. */
+export function judgeWrongUnit({state,exit,ready,named}){
+ if(ready||state!=='failed'||!(exit>0))return 'WRONG_UNIT_STARTED';
+ return named?'NONE':'WRONG_UNIT_REASON';
+}
+
+export const workerValue=({ready,lock,state,killMode,stopMs,startMs}={})=>
+ 'READY:'+flag(ready)+',LOCK:'+word(LOCK_LABELS,lock)+',ACTIVE:'+word(UNIT_STATES,state)+
+ ',KILL:'+word(KILL_MODES,killMode)+',STOPSEC:'+(Number.isFinite(stopMs)?whole(stopMs/1000):'NA')+
+ ',MS:'+whole(startMs);
+export function judgeWorker({ready,lock,state,killMode,stopMs}){
+ if(!ready)return state==='failed'||state==='inactive'?'WORKER_START_FAILED':'WORKER_NOT_READY';
+ if(lock!=='NOT_NEEDED')return 'WORKER_LOCK_WRONG';
+ return state==='active'&&killMode==='mixed'&&stopMs===STOP_LIMIT_MS?'NONE':'WORKER_UNIT_WRONG';
+}
+
+export const idleValue=({active,asked,units,records}={})=>
+ 'ACTIVE:'+flag(active)+',HEALTH:'+whole(asked)+',UNITS:'+whole(units)+',REC:'+whole(records);
+export function judgeIdle({active,asked,units,records}){
+ if(!active)return 'WORKER_DIED';
+ return asked>0&&units===0&&records===0?'NONE':'IDLE_FAILED';
+}
+
+/** OK, READY, BLOCK or NA of one start test of stage B. */
+const startWordOf=report=>report?barValue(report).slice(4):'NA';
+export const submitValue=({first,second,outcome,hashEqual}={})=>
+ 'S1:'+startWordOf(first)+',S2:'+startWordOf(second)+',OUT:'+word(OUTCOMES,outcome)+',HASH:'+equal(hashEqual);
+/** SUBMIT must store a new job with the contract hash of PLAN. run: {report,exit,timedOut}. */
+export function judgeSubmit(run,planHash){
+ if(run.timedOut)return 'PROGRAM_TIMEOUT';
+ const report=run.report;
+ if(!report)return 'NO_OUTPUT';
+ if(run.exit===0&&report.outcome==='SUBMITTED'&&report.contract_hash===planHash&&
+  /^[a-f0-9-]{36}$/.test(report.run_id))return 'NONE';
+ return report.refusal??'SUBMIT_FAILED';
+}
+
+/** The time limit of one READ while the driver waits for the job. It ends soon after the wait does, so the limit of
+ * the whole driver does not come before the stop of the worker and the end check.
+ */
+export const readLimitMs=(until,now)=>Math.min(70000,Math.max(5000,until-now));
+
+/** A job is final when both of its rows are (request sheet, C8). */
+export const jobFinal=report=>JOB_STATES.slice(2).includes(report?.job_status)&&
+ ['CANCELLED','SUCCEEDED'].includes(report?.foundation_status);
+
+export const jobValue=({job,found}={})=>'STATUS:'+word(JOB_STATES,job?.status)+',PHASE:'+word(PHASES,job?.phase)+
+ ',FOUND:'+word(FOUNDATION_STATES,found?.status)+',ATT:'+whole(found?.attempts);
+export const judgeJob=({job,found})=>job?.status==='NO_VALID_CANDIDATE'&&job.phase==='COMPLETE'&&
+ found?.status==='SUCCEEDED'&&found.attempts===1?'NONE':'JOB_NOT_PASSED';
+
+/** The candidate rows of the chunk table, and how many of them ran to the end of the validation bars. */
+export function chunkFigures(chunks=[]){
+ const candidates=chunks.filter(row=>String(row.step_id).startsWith('candidate:'));
+ const finished=candidates.filter(row=>row.next_bar===CANDIDATE_END_BAR&&row.unit_name===null).length;
+ return {chunks:chunks.length,candidates:candidates.length,finished};
+}
+
+/** The blocks of the finished candidates, by the block size that the foundation contract stores
+ * (quant-research-foundation.js:302), or null without the rows or that size.
+ */
+export const rowBlocks=(chunks,chunkBars)=>chunks&&Number.isInteger(chunkBars)&&chunkBars>0?
+ chunkFigures(chunks).finished*Math.ceil(CANDIDATE_END_BAR/chunkBars):null;
+
+export function stepsValue({job,found,steps,chunks,audit,launches,ledgers,unitMax}={}){
+ const figures=chunks?chunkFigures(chunks):{};
+ return 'EVAL:'+whole(job?.evaluations)+',STEPS:'+whole(steps)+',CHUNKS:'+whole(figures.chunks)+
+  ',CAND:'+whole(figures.candidates)+',ROWBLOCKS:'+whole(rowBlocks(chunks,found?.chunk_bars))+
+  ',UMAX:'+whole(unitMax)+',AUDIT:'+whole(audit?.queued)+'/'+whole(audit?.prepared)+'/'+whole(audit?.finished)+
+  ',IO:'+whole(launches)+'/'+whole(ledgers);
+}
+
+/** 21 candidates of 5 blocks each, one binding row, never two units at once and no I/O ledger row. watched is the
+ * number of job units that the watch saw: it may miss one, but it cannot see more than there are blocks.
+ */
+export function judgeRows({job,found,steps,chunks,audit,launches,ledgers,unitMax,watched}){
+ if(unitMax>1)return 'UNITS_TWO';
+ const figures=chunkFigures(chunks),blocks=CANDIDATES*BLOCKS_PER_CANDIDATE;
+ if(!(job?.evaluations===CANDIDATES&&steps===CANDIDATES&&figures.chunks===CANDIDATES+1&&
+  figures.candidates===CANDIDATES&&figures.finished===CANDIDATES&&rowBlocks(chunks,found?.chunk_bars)===blocks&&
+  !(watched>blocks)&&audit.queued===1&&audit.prepared===1&&audit.finished===1&&launches===0&&ledgers===0))
+  return 'ROWS_WRONG';
+ // Each block is one unit, so a watch that never saw one with a process proves nothing about two at once.
+ return unitMax===1?'NONE':'MEASUREMENT_MISSING';
+}
+
+/** The times of the job blocks from the unit watch. units: {name,from,to} in ms; to is null while loaded.
+ * since is the moment the last start test began, runId the id of the job.
+ * gap: end of the last start-test unit to the first job unit. first, mid (the median) and slowest: loaded time of a
+ * job unit.
+ */
+export function blockFigures(units,{runId,since}){
+ const jobs=units.filter(unit=>unit.name.startsWith('robot-quant-'+runId+'-')).sort((a,b)=>a.from-b.from);
+ const tries=units.filter(unit=>unit.name.startsWith('robot-quant-starttest-')&&unit.from>=since&&unit.to!==null);
+ const times=jobs.filter(unit=>unit.to!==null).map(unit=>unit.to-unit.from).sort((a,b)=>a-b);
+ const half=times.length>>1;
+ return {gap:jobs.length&&tries.length?jobs[0].from-Math.max(...tries.map(unit=>unit.to)):null,
+  first:jobs.length&&jobs[0].to!==null?jobs[0].to-jobs[0].from:null,
+  mid:times.length?times.length%2?times[half]:(times[half-1]+times[half])/2:null,
+  slowest:times.length?times.at(-1):null,blocks:jobs.length};
+}
+
+export const timeValue=({job,used,plan,submit,gap,first,slowest,blocks,mid}={})=>
+ 'JOB:'+whole(job)+',USED:'+whole(used)+',PER:'+whole(used/(CANDIDATES*BLOCKS_PER_CANDIDATE))+
+ ',PLAN:'+whole(plan)+',SUBMIT:'+whole(submit)+',GAP:'+whole(gap)+',FIRST:'+whole(first)+
+ ',SLOWEST:'+whole(slowest)+',BLOCKS:'+whole(blocks)+',MID:'+whole(mid);
+
+/** What changed in the storage folder between two results of storageNames. The record folder was empty before. */
+export function storeChanges(before,after){
+ const old=JSON.parse(before),now=JSON.parse(after);
+ const pending=now.names.filter(name=>name.startsWith('.pending-')).length;
+ const locks=now.names.filter(name=>name.startsWith('.storage-lock')).length;
+ const added=now.names.filter(name=>!old.names.includes(name)&&!name.startsWith('.pending-')&&
+  !name.startsWith('.storage-lock'));
+ const dirs=added.filter(name=>/^[a-f0-9]{64}$/.test(name)).length; // dataset-store.js:107-110
+ const atr=added.filter(name=>/^atr14-[a-f0-9]{64}\.json$/.test(name)).length; // research-dataset-store.js:64
+ const removed=old.names.filter(name=>!now.names.includes(name)).length;
+ return {dirs,atr,other:added.length-dirs-atr+removed,records:now.records.length,pending,locks};
+}
+
+export const storeValue=({dirs,atr,other,records,pending,locks}={})=>'DIRS:'+whole(dirs)+',ATR:'+whole(atr)+
+ ',OTHER:'+whole(other)+',REC:'+whole(records)+',PEND:'+whole(pending)+',LOCK:'+whole(locks);
+export const judgeStore=({dirs,atr,other,records,pending,locks})=>
+ dirs===1&&atr===1&&other===0&&records===0&&pending===0&&locks===0?'NONE':'STORE_WRONG';
+
+export const stopValue=({ms,state,result,units,store,source}={})=>'MS:'+whole(ms)+',STATE:'+word(UNIT_STATES,state)+
+ ',RESULT:'+word(UNIT_RESULTS,result)+',UNITS:'+whole(units)+',STORE:'+equal(store)+',SRC:'+equal(source);
+export function judgeStop({ms,state,result,units,store}){
+ if(!(ms<=STOP_LIMIT_MS&&state==='inactive'&&result==='success'))return 'STOP_FAILED';
+ if(units!==0)return 'UNITS_LEFT';
+ return store?'NONE':'STORE_CHANGED';
 }

@@ -156,6 +156,13 @@ export function planArgument(world,requestKey){
  return smallRunArgument(input);
 }
 
+/** The argument of SUBMIT, READ or CANCEL for the request of one PLAN argument. */
+export function modeArgument(argument,mode,contractHash){
+ const input=JSON.parse(argument);
+ return smallRunArgument(mode==='SUBMIT'?{...input,mode,contract_hash:contractHash}:
+  {mode,request_key:input.request_key,contract_hash:contractHash});
+}
+
 /** The argument of the start test with its own key kept. PLAN alone does not know this key. */
 export const keptArgument=(argument,kept)=>JSON.stringify({...JSON.parse(argument),kept});
 
@@ -330,7 +337,13 @@ export async function startHealthPage(){
   close:()=>new Promise(resolve=>{server.closeAllConnections();server.close(()=>resolve());})};
 }
 
-/** The unit file of the research worker of stages B and C. killMode other than mixed is for the refusal case. */
+/** The unit file of the research worker of stages B and C. killMode other than mixed is for the refusal case.
+ * The release holds no unit file of this worker (.deploy/astra-trade-quant.service is another service), so the
+ * text follows what the release states about it: KillMode mixed and a stop limit of at least 90 s are checked at
+ * start (src/postgres/quant-foundation-recovery.js:87-101), Restart=no is in item 9 of
+ * docs/PF2_STAGING_ACCEPTANCE_PACKET_2026-10-01.md, and the worker needs the main disk limits of its controls
+ * file (src/postgres/quant-research-main.js:76). Paths, settings and the start file are those of the runner.
+ */
 export function unitText({node,release,envFile,logFile,devicePath,killMode='mixed'}){
  return ['[Unit]','Description=Research worker of the rehearsal','[Service]','Type=exec',
   'WorkingDirectory='+release,'EnvironmentFile='+envFile,
