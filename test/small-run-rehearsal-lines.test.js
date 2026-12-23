@@ -5,18 +5,22 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import net from 'node:net';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {CODES,KEYS,STEPS_A,STEPS_B,barValue,blockFigures,chunkFigures,cleanValue,code,coldValue,faultTry,faultValue,
   formatLines,idleValue,jobFinal,jobValue,judgeIdle,judgeJob,judgeKept,judgeRows,judgeStart,judgeStop,judgeStore,
-  judgeSubmit,judgeWorker,judgeWrongUnit,keptValue,majorsValue,parseShow,planValue,readLimitMs,refuseValue,runnerValue,
-  slowestWarm,sourceValue,startFileFor,startValue,statusValue,stepsValue,stopTimeoutMs,stopValue,storeChanges,
-  storeValue,submitValue,timeValue,tryGroup,valuePattern,workerLogFacts,workerValue,
+  judgeSubmit,judgeWorker,judgeWrongUnit,keptValue,leftCounts,leftSum,majorsValue,parseShow,planValue,readLimitMs,
+  refuseValue,runnerValue,slowestWarm,sourceValue,startFileFor,startValue,statusValue,stepsValue,stopTimeoutMs,
+  stopValue,storeChanges,storeValue,submitValue,timeValue,tryGroup,valuePattern,workerLogFacts,workerValue,
   wrongUnitValue} from '../tools/small-run/rehearsal/lines.mjs';
+import {STEPS_C1} from '../tools/small-run/rehearsal/lines-c1.mjs';
+import {STEPS_C2} from '../tools/small-run/rehearsal/lines-c2.mjs';
 import {HEALTH_LIMITS,MARKER,capacityPolicy,deviceNumbers,diskDevice,environmentText,ioControls,keptArgument,
-  modeArgument,payloadProgram,planArgument,pythonPath,startHealthPage,storageNames,unitText,writeKeptLeftovers,
-  writeStandIn,writeStartFiles,writeWorldConfig} from '../tools/small-run/rehearsal/world.mjs';
-import {tailText,unitWatch} from '../tools/small-run/rehearsal/stage-b.mjs';
+  modeArgument,otherDisk,payloadProgram,planArgument,pythonPath,removeNamed,startHealthPage,storageNames,storageView,
+  unitText,writeKeptLeftovers,writeStandIn,writeStartFiles,writeWorldConfig} from '../tools/small-run/rehearsal/world.mjs';
+import {createCases,databaseGate,tailText,unitProcesses,unitWatch,
+  waitFor} from '../tools/small-run/rehearsal/stage-tools.mjs';
 import {checkSmallRunInput} from '../tools/small-run/request.mjs';
 import {SMALL_RUN_START_LIBRARY} from '../tools/small-run/start-test-source.mjs';
 import {validateCapacityPolicy} from '../src/quant-research/capacity-contract.js';
@@ -39,8 +43,14 @@ test('a stage that reached nothing still has every key with NA',()=>{
     assert.deepEqual(invalid,[]);
     assert.equal(file,keys.map(([key])=>key+'=NA\n').join(''));
   }
-  assert.deepEqual([KEYS.A.length,KEYS.B.length,KEYS.C.length],[12,11,9]);
-  for(const stage of ['A','B','C'])assert.deepEqual(KEYS[stage].at(-1),['RH_'+stage+'_FAULT',900]);
+  assert.deepEqual(Object.keys(KEYS),['A','B','C1','C2']);
+  assert.deepEqual([KEYS.A.length,KEYS.B.length,KEYS.C1.length,KEYS.C2.length],[12,11,10,10]);
+  for(const [stage,keys] of Object.entries(KEYS)){
+    assert.deepEqual(keys.at(-1),['RH_'+stage+'_FAULT',900]);
+    assert.ok(keys.every(([key])=>key.startsWith('RH_'+stage+'_')));
+  }
+  assert.equal(KEYS.C1[0][0],'RH_C1_STATUS');
+  assert.equal(KEYS.C2[0][0],'RH_C2_STATUS');
 });
 
 test('a value without the public form is marked and never written',()=>{
@@ -245,15 +255,30 @@ test('the fault line names the step and holds only public characters',()=>{
   assert.ok(faultValue({step:'X',message:'z'.repeat(5000),log:Array(20).fill('q'.repeat(400))}).length<=900);
 });
 
-test('the workflow publishes exactly the keys of stages A and B, in two steps of at most ten lines each',async()=>{
+test('the workflow publishes exactly the keys of every stage, at most ten lines in one step',async()=>{
   const workflow=await text(WORKFLOW);
   const list=stage=>KEYS[stage].map(([key,cap])=>key+':'+cap).join(' ');
   const lists=[...workflow.matchAll(/^\s*set -- (RH_.*)$/gm)].map(match=>match[1]);
-  assert.deepEqual(lists,[list('A'),list('A'),list('B'),list('B')]);
+  assert.deepEqual(lists,[list('A'),list('A'),list('B'),list('B'),list('C1'),list('C2')]);
   const ranges=[...workflow.matchAll(/PUBLISH_FROM: '(\d+)'\n\s*PUBLISH_TO: '(\d+)'/g)]
     .map(match=>[Number(match[1]),Number(match[2])]);
-  assert.deepEqual(ranges,[[1,10],[11,KEYS.A.length],[1,10],[11,KEYS.B.length]]);
+  assert.deepEqual(ranges,[[1,10],[11,KEYS.A.length],[1,10],[11,KEYS.B.length],[1,KEYS.C1.length],[1,KEYS.C2.length]]);
   for(const [from,to] of ranges)assert.ok(to-from+1<=10);
+  // C1 runs only after a passed stage B; C2 also when C1 failed. Each has its own limit inside the job limit.
+  assert.match(workflow,/id: stage_c1\n        if: steps\.stage_b\.outcome == 'success'\n        timeout-minutes: 25\n/);
+  assert.ok(workflow.includes("id: stage_c2\n        if: ${{ !cancelled() && steps.stage_b.outcome == 'success' }}\n"+
+    '        timeout-minutes: 20\n'));
+  for(const stage of ['C1','C2']){
+    const id='stage_'+stage.toLowerCase();
+    assert.ok(workflow.includes('run.mjs '+stage+'\n'));
+    assert.ok(workflow.includes('f="$RUNNER_TEMP/rh/'+stage+'.lines"'));
+    assert.ok(workflow.includes("if: always() && steps."+id+".outcome != 'skipped'"));
+    assert.ok(workflow.includes("if: always() && steps."+id+".outcome == 'skipped'"));
+  }
+  const order=['run.mjs B\n','rh/B.lines','run.mjs C1\n','rh/C1.lines','run.mjs C2\n','rh/C2.lines','was not reached']
+    .map(part=>workflow.indexOf(part));
+  assert.deepEqual(order,[...order].sort((a,b)=>a-b));
+  assert.ok(order.every(at=>at>0));
   // Stage B runs only after a passed stage A, with its own limit inside the job limit.
   assert.match(workflow,/id: stage_b\n        if: steps\.stage_a\.outcome == 'success'\n        timeout-minutes: 20\n/);
   assert.match(workflow,/steps\.stage_b\.outcome == 'skipped'/);
@@ -267,7 +292,7 @@ test('the workflow starts only on the working branch and pins the release',async
   assert.match(workflow,/^on:\n  push:\n    branches: \[codex\/fe2b-ci-local-fix\]\n    paths:\n      - tools\/small-run\/\*\*\n      - tools\/linux-soak\/lines\.mjs\n      - tools\/linux-soak\/classify\.mjs\n      - \.github\/workflows\/small-run-rehearsal\.yml\npermissions:\n  contents: read\n/m);
   assert.doesNotMatch(workflow,/pull_request|workflow_dispatch|upload-artifact|continue-on-error|secrets\./);
   assert.match(workflow,/\n  cancel-in-progress: true\n/);
-  assert.match(workflow,/\n    timeout-minutes: 60\n/);
+  assert.match(workflow,/\n    timeout-minutes: 100\n/);
   const commit=driver.match(/RELEASE_COMMIT='([a-f0-9]{40})'/)[1];
   assert.equal(commit,'e57963548381768c038986ce1abcc7848f41c6d2');
   assert.match(driver,/RELEASE_TREE='8dc0cb066cea07012984485c8845196569f1cc4b'/);
@@ -288,13 +313,13 @@ function drive(stage){
   });
 }
 
-test('stage C is not built yet',async()=>{
-  assert.deepEqual(await drive('C'),{status:1,stdout:'REHEARSAL NOT_BUILT\n',stderr:''});
-  assert.deepEqual(await drive('D'),{status:1,stdout:'REHEARSAL USAGE run.mjs A|B\n',stderr:''});
+test('another word than a stage gets the usage line',async()=>{
+  for(const word of ['C','D','c1','toString'])
+    assert.deepEqual(await drive(word),{status:1,stdout:'REHEARSAL USAGE run.mjs A|B|C1|C2\n',stderr:''},word);
 });
 
 test('the driver refuses another system than Linux',{skip:process.platform==='linux'},async()=>{
-  for(const stage of ['A','B'])
+  for(const stage of ['A','B','C1','C2'])
     assert.deepEqual(await drive(stage),{status:1,stdout:'REHEARSAL REFUSED NOT_LINUX\n',stderr:''});
 });
 
@@ -419,6 +444,14 @@ test('the health page answers the product form and can be switched',async t=>{
   page.set(false);
   assert.deepEqual(await (await fetch(page.url)).json(),{ok:false,mode:'PAPER_ONLY'});
   assert.equal(page.asked(),2);
+  assert.equal(page.bad(),1);
+  // Exactly the next answers say not ready, then the page is as it was set.
+  page.set(true);
+  page.failNext();
+  const answers=[];
+  for(let n=0;n<3;n++)answers.push((await (await fetch(page.url)).json()).ok);
+  assert.deepEqual(answers,[false,true,true]);
+  assert.equal(page.bad(),2);
 });
 
 // Stage B.
@@ -671,4 +704,290 @@ test('the end of a log is read and a missing log is empty',async t=>{
   await fs.writeFile(file,'0123456789');
   assert.equal(tailText(file),'0123456789');
   assert.equal(tailText(file,4),'6789');
+});
+
+// Stages C1 and C2: what they share.
+
+const UUID='0a0b0c0d-1111-4222-8333-444455556666';
+
+test('every code of the shared stage tools is listed, and the step names of C1 and C2 are public words',async()=>{
+  const shared=await text('tools/small-run/rehearsal/stage-tools.mjs');
+  const names=[...shared.matchAll(/(?:failure|fault|must)\('([A-Z0-9_]+)'/g)].map(match=>match[1]);
+  assert.ok(names.length>=10);
+  for(const name of names)assert.ok(CODES.includes(name),name);
+  for(const name of ['CASE_WRONG','MOMENT_MISSED','NO_TIME','SMALL_RUN_CANCEL_NOT_FINAL','JOB_FACTS_AMBIGUOUS',
+    'JOB_FACTS_INVALID','FOUNDATION_IO_UNRESOLVED'])assert.ok(CODES.includes(name),name);
+  assert.equal(new Set(CODES).size,CODES.length);
+  for(const steps of [STEPS_C1,STEPS_C2]){
+    assert.deepEqual([steps[0],steps.at(-1)],['START','DONE']);
+    assert.ok(steps.every(step=>/^[A-Z_]+$/.test(step)));
+  }
+  assert.deepEqual([STEPS_C1.length,STEPS_C2.length],[19,13]);
+});
+
+test('the storage view names the kind of each leftover and only new leftovers are removed',async t=>{
+  const folder=await fs.mkdtemp(path.join(os.tmpdir(),'small-run-view-'));
+  t.after(()=>fs.rm(folder,{recursive:true,force:true}));
+  const ledger=path.join(folder,'.storage-reservations');
+  await fs.mkdir(ledger);
+  await fs.writeFile(path.join(folder,'.database-owner.json'),'{}');
+  const before=storageView(folder);
+  for(const name of ['.storage-lock','.storage-lock.old-'+UUID,HASH64])await fs.mkdir(path.join(folder,name));
+  for(const name of ['.pending-'+UUID,'atr14-'+HASH64+'.json','x'])await fs.writeFile(path.join(folder,name),'x');
+  await fs.writeFile(path.join(ledger,UUID+'.json'),'{"purpose":"quant-io-readiness-v1"}');
+  await fs.writeFile(path.join(ledger,UUID.replace('0a','1a')+'.json'),'{"diskBytes":1}');
+  await fs.writeFile(path.join(ledger,UUID+'.json.tmp'),'{');
+  const view=storageView(folder);
+  assert.deepEqual(view.records.map(entry=>entry.kind).sort(),['DATA','READY','TEMP']);
+  const counts=leftCounts(before,view);
+  assert.deepEqual(counts,{held:1,locks:1,temps:1,records:1,ready:1,pendDirs:0,pendFiles:1,other:1,removed:0,dirs:1,
+    atr:1});
+  assert.equal(leftSum(counts),7);
+  removeNamed(folder,view,before);
+  const after=leftCounts(before,storageView(folder));
+  assert.deepEqual([leftSum(after),after.other,after.dirs,after.atr],[1,1,1,1]);
+  // A name of before that is gone is counted as removed.
+  await fs.rm(path.join(folder,'.database-owner.json'));
+  assert.equal(leftCounts(before,storageView(folder)).removed,1);
+  await fs.rm(ledger,{recursive:true});
+  assert.deepEqual(storageView(folder).records,[]);
+});
+
+test('the second disk is a whole block device with another number, a loop device only as the last choice',()=>{
+  const disks={'7:0':['loop0'],'8:0':['sda'],'8:1':['sda/sda1'],'8:16':['sdb']};
+  const make=present=>({list:()=>present,realpath:target=>'/sys/devices/'+disks[target.split('/').at(-1)][0],
+    exists:target=>target==='/sys/devices/sda/sda1/partition',
+    readText:target=>Object.keys(disks).find(key=>'/sys/devices/'+disks[key][0]+'/dev'===target)+'\n',
+    statNode:target=>({isBlockDevice:()=>true,rdev:{'/dev/loop0':0x700n,'/dev/sda':0x800n,'/dev/sdb':0x810n}[target]})});
+  const own={device:'8:0',devicePath:'/dev/sda'};
+  assert.deepEqual(otherDisk(own,make(['8:16','7:0','8:1','8:0'])),{device:'8:16',devicePath:'/dev/sdb'});
+  assert.deepEqual(otherDisk(own,make(['7:0','8:0','8:1'])),{device:'7:0',devicePath:'/dev/loop0'});
+  assert.equal(otherDisk(own,make(['8:0','8:1'])),null);
+});
+
+test('a wait returns the value or names itself, and the processes of a unit have their state letter',async t=>{
+  let asked=0;
+  assert.equal(await waitFor(()=>++asked>2&&asked,{limitMs:5000,everyMs:1,code:'GATE_NOT_HELD'}),3);
+  await assert.rejects(waitFor(()=>false,{limitMs:5,everyMs:1,code:'LEASE_NOT_SEEN'}),{code:'LEASE_NOT_SEEN'});
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'small-run-procs-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const unit=path.join(root,'app.slice','robot-quant-a.service');
+  await fs.mkdir(unit,{recursive:true});
+  await fs.writeFile(path.join(unit,'cgroup.procs'),'11\n12\n13\n');
+  const stat={'/proc/11/stat':'11 (python3) T 1 2','/proc/12/stat':'12 (a) b) S 1 2'};
+  const fsp={...fs,readdir:fs.readdir,readFile:async(file,form)=>{
+    if(!file.startsWith('/proc/'))return fs.readFile(file,form);
+    if(!(file in stat))throw Object.assign(new Error('gone'),{code:'ENOENT'});
+    return stat[file];
+  }};
+  assert.deepEqual(await unitProcesses(root,'robot-quant-a.service',{fsp}),[{pid:11,state:'T'},{pid:12,state:'S'}]);
+  assert.deepEqual(await unitProcesses(root,'robot-quant-b.service',{fsp}),[]);
+});
+
+/** A server that sends every chunk back, and one client through the gate. */
+async function gated(t,hold){
+  const received=[],open=new Set();
+  const server=net.createServer(socket=>{
+    open.add(socket);
+    socket.on('error',()=>{});
+    socket.on('close',()=>open.delete(socket));
+    socket.on('data',chunk=>{received.push(String(chunk));socket.write(chunk);});
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const gate=await databaseGate({url:'postgresql://u:p@127.0.0.1:'+server.address().port+'/db',text:'COMMIT\0',hold});
+  const url=new URL(gate.url);
+  assert.deepEqual([url.hostname,url.username,url.password,url.pathname],['127.0.0.1','u','p','/db']);
+  assert.notEqual(Number(url.port),server.address().port);
+  const client=net.connect(Number(url.port),'127.0.0.1'),answers=[];
+  client.on('error',()=>{});
+  client.on('data',chunk=>answers.push(String(chunk)));
+  await new Promise(resolve=>client.once('connect',resolve));
+  t.after(async()=>{
+    client.destroy();
+    await gate.close();
+    for(const socket of open)socket.destroy();
+    await new Promise(resolve=>server.close(resolve));
+  });
+  const say=async message=>{
+    const count=answers.length;
+    client.write(message);
+    await waitFor(()=>answers.length>count,{limitMs:5000,everyMs:5,code:'GATE_PATH_WRONG'});
+  };
+  return {gate,client,received,answers,open,say};
+}
+const pause=()=>new Promise(resolve=>setTimeout(resolve,100));
+
+test('the database gate keeps the first marked message from the server until release, once',async t=>{
+  const {gate,client,received,answers,say}=await gated(t,'REQUEST');
+  await say('hello');
+  client.write('COMMIT\0');
+  await gate.held(5000);
+  await pause();
+  assert.deepEqual([received,answers],[['hello'],['hello']]);
+  gate.release();
+  await waitFor(()=>answers.length===2,{limitMs:5000,everyMs:5,code:'GATE_PATH_WRONG'});
+  assert.equal(answers[1],'COMMIT\0');
+  await say('COMMIT\0');
+  assert.equal(received.length,3);
+});
+
+test('the database gate keeps the answer to the first marked message until release',async t=>{
+  const {gate,client,received,answers}=await gated(t,'ANSWER');
+  client.write('COMMIT\0');
+  await gate.held(5000);
+  await pause();
+  assert.deepEqual([received,answers],[['COMMIT\0'],[]]);
+  gate.release();
+  await waitFor(()=>answers.length===1,{limitMs:5000,everyMs:5,code:'GATE_PATH_WRONG'});
+});
+
+test('the server side of a held client that dies stays open until drop',async t=>{
+  const {gate,client,received,open}=await gated(t,'REQUEST');
+  await assert.rejects(gate.held(20),{code:'GATE_NOT_HELD'});
+  client.write('COMMIT\0');
+  await gate.held(5000);
+  client.destroy();
+  await pause();
+  assert.equal(open.size,1);
+  gate.drop();
+  await waitFor(()=>open.size===0,{limitMs:5000,everyMs:5,code:'GATE_PATH_WRONG'});
+  assert.deepEqual(received,[]);
+});
+
+test('the frame of a stage writes its line file, its status tail and its exit code',async t=>{
+  const folder=await fs.mkdtemp(path.join(os.tmpdir(),'small-run-frame-'));
+  t.after(()=>fs.rm(folder,{recursive:true,force:true}));
+  const frame=(name,body)=>new Promise(resolve=>{
+    const source="import {createStage} from './tools/small-run/rehearsal/stage-tools.mjs';\n"+
+      'const tools={say:text=>console.log(text),children:new Set(),\n'+
+      ' failure:code=>Object.assign(new Error(code),{code})};\n'+
+      "const stage=createStage({name:'"+name+"',steps:['START','SOURCE','DONE'],limitMs:60000,\n"+
+      ' env:{RUNNER_TEMP:process.argv[1]},tools'+(name==='C1'?",tail:()=>',OK:13'":'')+'});\n'+body;
+    const child=spawn(process.execPath,['--input-type=module','-e',source,folder],
+      {cwd:root,stdio:['ignore','pipe','pipe'],timeout:30000});
+    let stdout='',stderr='';
+    child.stdout.on('data',data=>{stdout+=data;});
+    child.stderr.on('data',data=>{stderr+=data;});
+    child.on('close',status=>resolve({status,stdout,stderr}));
+  });
+  const lines=async name=>(await fs.readFile(path.join(folder,'rh',name+'.lines'),'utf8')).split('\n');
+  const passed=await frame('B',"stage.setFile('S');stage.begin('SOURCE');stage.finish();");
+  assert.deepEqual(passed,{status:0,stdout:'B step SOURCE\nB PASS\n',stderr:''});
+  let file=await lines('B');
+  assert.deepEqual([file[0],file.at(-2),file.length],['RH_B_STATUS=PASS,DONE,NONE,FILE:S','RH_B_FAULT=none',
+    KEYS.B.length+1]);
+  const failed=await frame('C1',"stage.begin('SOURCE');stage.record(tools.failure('NO_TIME'));\n"+
+    "stage.record(tools.failure('GATE_NOT_HELD'));stage.finish();");
+  assert.deepEqual([failed.status,failed.stderr],[1,'']);
+  file=await lines('C1');
+  assert.equal(file[0],'RH_C1_STATUS=FAIL,SOURCE,NO_TIME,FILE:NA,OK:13');
+  assert.match(file.at(-2),/^RH_C1_FAULT=step_SOURCE,Error,NO_TIME,NO_TIME$/);
+  const halted=await frame('C2',"stage.onHalt(()=>console.log('halt'));stage.halt('STOPPED');");
+  assert.deepEqual([halted.status,halted.stdout],[1,'C2 fault START\nhalt\n']);
+  assert.equal((await lines('C2'))[0],'RH_C2_STATUS=FAIL,START,STOPPED,FILE:NA');
+  // A case that ran once more is counted on the status line, also when its second try was good.
+  const again=await frame('C1',"stage.repeated();stage.finish();");
+  assert.equal(again.status,0);
+  assert.equal((await lines('C1'))[0],'RH_C1_STATUS=PASS,DONE,NONE,FILE:NA,OK:13,AGAIN:1');
+});
+
+/** Worlds that need no system, and a stage that keeps the codes of its faults. */
+function caseWorlds({time=1e9,left={},clean=true}={}){
+  const log=[],faults=[];
+  const stage={begin:name=>log.push('begin '+name),left:()=>time,record:error=>faults.push(error.code)};
+  const zero=leftCounts({names:[],records:[]},{names:[],records:[]});
+  const cases=createCases({stage,open:async n=>({n,workerUp:false,storageRoot:os.tmpdir(),
+    before:{names:[],records:[]},clean:async()=>clean,settledUnits:async()=>[],left:()=>({...zero,...left}),
+    close:async()=>{log.push('close '+n);}})});
+  return {cases,log,faults};
+}
+const said=(word,extra={})=>async world=>({word,code:'NONE',values:{n:world?.n??null},...extra});
+
+test('a case that is not OK closes its world, and a missed moment runs once more in a new one',async()=>{
+  const {cases,log,faults}=caseWorlds();
+  assert.deepEqual((await cases.run('A',0,said('OK'))).values,{n:1});
+  assert.deepEqual((await cases.run('B',0,said('OK'))).values,{n:1});
+  const twice=await cases.run('C',0,async(world,attempt)=>({word:attempt===1?'MISSED':'OK',values:{n:world.n}}));
+  assert.deepEqual(twice.values,{n:2});
+  await cases.run('D',0,said('MISSED'));
+  await cases.run('E',0,said('WRONG',{keep:true}));
+  assert.equal(cases.current().n,4);
+  await cases.run('F',0,said('WRONG',{code:'READS_WRONG'}));
+  assert.equal(cases.current(),null);
+  const thrown=await cases.run('G',0,async()=>{throw Object.assign(new Error('x'),{code:'JOB_FACTS_INVALID'});});
+  assert.deepEqual([thrown.word,thrown.code,thrown.values],['WRONG','JOB_FACTS_INVALID',null]);
+  assert.deepEqual(cases.counts(),{ok:3,wrong:3,missed:1});
+  assert.deepEqual(faults,['MOMENT_MISSED','CASE_WRONG','READS_WRONG','JOB_FACTS_INVALID']);
+  assert.deepEqual(log.filter(line=>line.startsWith('close')),['close 1','close 2','close 3','close 4','close 5']);
+  assert.equal(cases.lastLeft(),0);
+});
+
+test('a case without time gets no word, a case without a world opens none, and an unclean world is replaced',async()=>{
+  const late=caseWorlds({time:60999});
+  assert.deepEqual(await late.cases.run('A',1000,said('OK')),{word:null,code:'NO_TIME',values:null});
+  assert.deepEqual([late.faults,late.cases.counts(),late.cases.current()],[['NO_TIME'],{ok:0,wrong:0,missed:0},null]);
+  const bare=caseWorlds();
+  assert.deepEqual((await bare.cases.run('SQL',0,said('OK'),{open:false,prove:false})).values,{n:null});
+  const unclean=caseWorlds({clean:'NOT_CLEAN'});
+  await unclean.cases.run('A',0,said('OK'));
+  assert.equal((await unclean.cases.run('B',0,said('OK'),{prove:false})).values.n,1);
+  assert.deepEqual(unclean.faults,[]);
+  assert.equal((await unclean.cases.run('C',0,said('OK'))).values.n,2);
+  assert.deepEqual(unclean.faults,['NOT_CLEAN']);
+});
+
+test('the proof of a world records its code before drop() closes it, also when the proof throws',async()=>{
+  const died=caseWorlds({clean:'WORKER_DIED'});
+  await died.cases.run('A',0,said('OK'));
+  await died.cases.drop();
+  assert.deepEqual([died.faults,died.cases.current(),died.log.at(-1)],[['WORKER_DIED'],null,'close 1']);
+  const broken=caseWorlds({clean:{then:(resolve,reject)=>reject(Object.assign(new Error('x'),{code:'ECONNRESET'}))}});
+  await broken.cases.run('A',0,said('OK'));
+  await broken.cases.drop();
+  assert.deepEqual(broken.faults,['ECONNRESET']);
+  const fine=caseWorlds();
+  await fine.cases.run('A',0,said('OK'));
+  await fine.cases.drop();
+  assert.deepEqual(fine.faults,[]);
+});
+
+test('a world that is dirty by design is closed without a report and serves no case that wants a proof',async()=>{
+  const {cases,faults}=caseWorlds({clean:'NOT_CLEAN'});
+  await cases.run('A',0,said('OK',{dirty:true}));
+  assert.equal((await cases.run('B',0,said('OK'),{prove:false})).values.n,1);
+  assert.equal((await cases.run('C',0,said('OK',{dirty:true}))).values.n,2);
+  await cases.drop();
+  assert.deepEqual(faults,[]);
+  // An error can say it too: the world is kept and no proof follows.
+  await cases.run('D',0,async()=>{throw Object.assign(new Error('x'),{code:'JOB_TIMEOUT',keep:true,dirty:true});});
+  await cases.drop();
+  assert.deepEqual(faults,['JOB_TIMEOUT']);
+});
+
+test('a missed moment that leaves something is reported, and the second try needs its own time',async()=>{
+  const {cases,faults}=caseWorlds({left:{pendFiles:1}});
+  const removed=caseWorlds();
+  let calls=0,time=1e9;
+  const stage={begin(){},left:()=>time,record:error=>removed.faults.push(error.code),repeated:()=>calls++};
+  const late=createCases({stage,open:async n=>({n,workerUp:false,storageRoot:os.tmpdir(),
+    before:{names:[],records:[]},clean:async()=>true,settledUnits:async()=>[],
+    left:()=>leftCounts({names:[],records:[]},{names:[],records:[]}),close:async()=>{}})});
+  // The stand-in leftover does not go by the removal, so the close throws after its report.
+  await assert.rejects(cases.run('A',0,said('MISSED')),{code:'LEFTOVER_WRONG'});
+  assert.deepEqual(faults,['LEFTOVER_WRONG','LEFTOVER_WRONG']);
+  const missed=await late.run('A',1000,async()=>{time=60999;return {word:'MISSED'};});
+  assert.deepEqual([missed.word,missed.code,late.counts(),removed.faults,calls],
+    [null,'NO_TIME',{ok:0,wrong:0,missed:1},['NO_TIME'],0]);
+  time=1e9;
+  await late.run('B',1000,async(world,attempt)=>({word:attempt===1?'MISSED':'OK'}));
+  assert.equal(calls,1);
+});
+
+test('a leftover that stays after a world is closed ends the stage',async()=>{
+  const {cases,log,faults}=caseWorlds({left:{other:1}});
+  await assert.rejects(cases.run('A',0,said('WRONG')),{code:'LEFTOVER_WRONG'});
+  // The case fault, then the report before the removal, then the rest that stayed. A stage keeps the first one.
+  assert.deepEqual(faults,['CASE_WRONG','LEFTOVER_WRONG','LEFTOVER_WRONG']);
+  assert.equal(log.at(-1),'close 1');
+  assert.equal(cases.lastLeft(),1);
 });

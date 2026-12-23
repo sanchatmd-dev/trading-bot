@@ -1,6 +1,6 @@
 # Linux rehearsal of the small research run
 
-Status: **Draft. Nothing here is a permission.** Packages 3 and 4 of the plan. Stages A and B are written, and stage C is not written yet. Stage A has run on a runner and passed, also with leftovers in the storage folder (2026-12-23). Stage B has not run on a runner yet. The first block of a cold start took about 27 s of the 30 s limit. Later starts are far faster. So the start test makes its tries before a job is submitted. No server is used.
+Status: **Draft. Nothing here is a permission.** Packages 3 and 4 of the plan. Stages A, B and C are written. Stage A has run on a runner and passed, also with leftovers in the storage folder (2026-12-23). Stage B has run on a runner and passed (2026-12-23). Stage C, in its two parts C1 and C2, has not run on a runner yet. The first block of a cold start took about 27 s of the 30 s limit. Later starts are far faster. So the start test makes its tries before a job is submitted. No server is used.
 
 Short names: P2 = the source of release `e579635`, unchanged. Code places are paths in P2. S5 = [checkpoint of 2 October](../../STAGING_STEP5_CHECKPOINT_2026-10-02.md). A **block** is up to 1,000 bars in one Python process. The **start test** runs the first block three times and stores nothing.
 
@@ -101,13 +101,14 @@ The old start file on the server accepts only its own Python path (see the hando
 
 ## 6. Three stages
 
-Each stage gives a result alone. A later stage runs only when A has passed.
+Each stage gives a result alone. B runs only when A has passed. C1 and C2, the two parts of stage C, run only when B has passed, and C2 runs also when C1 failed.
 
 | Stage | Content | Passes when |
 | --- | --- | --- |
 | **A** | disk limits for user units; PLAN alone and before each start test; start test with three start files: as planned (S), no cache at all (N), full cache (C), and once more with S after the file cache is dropped; wrong calls of the start file; leftovers in the storage folder (below) | each process ends by the rule of section 4, equal contract hash, nothing left, source unchanged, and every value of the warm tries of S was measured. The time bars are shown, but a missed bar does not fail the stage, except in the case with leftovers |
 | **B** | PLAN and start test; wrong unit is refused; right worker starts; 20 s idle; start test again; SUBMIT; whole job; stop | job `NO_VALID_CANDIDATE`, foundation row `SUCCEEDED`, one attempt, 21 candidates, 105 blocks, never two units at once, one new data set folder, one new ATR file, no record, no pending file, worker stopped in 90 s, and the gap, the first block and the slowest block were measured |
-| **C** | health pause and restart from the last block; CANCEL; worker stop inside a block; wrong disk; late start; stop proof that fails | each case ends in the state that P2 describes, and the leftovers are exactly those of section 4 |
+| **C1** | the ends of a job: the fact reads; a whole job; a used key; a SUBMIT whose answer is lost; CANCEL at three moments and on a job without a worker; worker stop and worker kill inside a block | every case ends as its judge wants, and nothing is left that the case does not leave by design |
+| **C2** | disturbances: wrong disk; late start; stop proof that fails; a whole job beside kept leftovers; health pause, short and lasting; a job after the file cache was dropped | the same, and after the last case no unit, no worker, no leftover, no new database and an unchanged source |
 
 In stage A the run with S decides. For N, C and the run with a dropped file cache, a missed ready gate or a proven time limit is a measurement and does not fail the stage. A run that ends in an unknown state always fails the stage, and no further process starts.
 
@@ -127,7 +128,45 @@ Stage B has its own world, and its steps are in `tools/small-run/rehearsal/stage
 
 The database stores no time for a block, so the block times come from a watch on the control groups of the research units, about every 100 ms. Each block gets its own control group, also when the worker uses one unit name for the blocks of a candidate. A time is from the first moment that saw the group to the first moment without it, so it is the time the unit was loaded, with an error of about one interval. It is a little shorter than `block_ms` of the start test, so do not compare the two directly. The same watch counts how many units had a process at once. The rows of the database and the stored block size give the number of blocks: 21 candidates that reached bar 4,850, five blocks each at 1,000 bars. `BLOCKS` in the time line is only what the watch saw. The stage fails if the watch saw more units than 105 (`ROWS_WRONG`) or never saw a unit with a process (`MEASUREMENT_MISSING`).
 
-Stage C uses two test files: a start file that waits four seconds, and a `systemctl` program that refuses the stop questions. They show the refusal codes. They do not show how often such a fault happens.
+### Stage C
+
+Stage C changes no program text and no product module. Only the outer world is disturbed: a gate in front of the database that holds one message, signals to processes, the health page, the page cache, the disk limit file, the start file, the `systemctl` program in the `PATH` of the start test and leftovers in the storage folder. A moment inside a job is found by watching the rows and the units, not by a fixed sleep. A case that did not hit its moment says `MISSED` and runs once more in a new world; it is never counted as passed. A case that ends otherwise than wanted is written into its line and the next case runs. The stage ends early only when the clean-up between cases fails.
+
+Each case starts from a proven state: a new world, or a proof that no research unit, no open row, no open launch and no leftover is there and that the worker runs or not as the case left it. What this proof or the close of a world finds is recorded before anything is removed, and it fails the stage. One world is unclean by design: the one with the killed worker.
+
+The cases of C1, in their order, in three worlds. A job does not skip its data set phase when the folder of the data set exists, so a second job in one world behaves like the first.
+
+| Case | What happens | Wanted |
+| --- | --- | --- |
+| `LOST_BEFORE` | SUBMIT is killed while its commit is held | no job; CANCEL waits for the lock and then answers `SMALL_RUN_JOB_NOT_FOUND`; row counts unchanged |
+| `IDLE_QUEUED` | CANCEL of a queued job without a worker | `CANCELLED` in both rows, no attempt |
+| `WAIT` | a whole job, read every 5 s | `NO_VALID_CANDIDATE` and `SUCCEEDED`, one attempt, 21 candidates, no lock wait of a read |
+| `EXISTING` | SUBMIT with the key of a finished job | `EXISTING`, the same run, no change of rows, no unit |
+| `LOST_AFTER` | the client is killed after the commit and before the answer | the job runs and ends as in `WAIT` |
+| `SQL` | the two texts of `tools/small-run/job-facts.mjs` against direct reads of one snapshot: no job, open, ended, cancelled | equal facts and counts, numbers as numbers, no id in the facts |
+| `CANCEL_BEFORE` | CANCEL held before its transaction, sent when the job is claimed | `CANCELLED` before the first evaluation |
+| `CANCEL_INSIDE` | the unit of a running block is frozen, then CANCEL | `CANCELLED` in at most 30 s; the one row keeps the unit name |
+| `CANCEL_BETWEEN` | CANCEL sent right after the commit of a candidate | `CANCELLED`, no row with a unit |
+| `IDLE_PAUSED` | a job pauses, the worker stops, then CANCEL | `CANCELLED` |
+| `STOP` | the worker is stopped inside a block | clean stop in at most 90 s; job `FAILED` with `RESEARCH_INTERRUPTED` |
+| `KILLED` | the worker is killed inside a block and a second one starts | the unit ends in at most 35 s; the row becomes `STOPPING` with `LEASE_EXPIRED` and stays; one readiness record and one pending file stay |
+| `IDLE_RUNNING` | CANCEL of that job without a worker | after 120 s `SMALL_RUN_CANCEL_NOT_FINAL`, exit 3; the row stays `STOPPING` |
+
+The cases of C2, in their order. One world without a worker serves `DISK`, `LATE` and `UNPROVEN`, one world serves `KEPT`, and one world with one worker serves the last three. `COLD` is last because it drops the file cache of the machine.
+
+| Case | What happens | Wanted |
+| --- | --- | --- |
+| `DISK` | the disk limit file names another disk | `SMALL_RUN_START_STORAGE` for the other device, before any process, nothing left |
+| `LATE` | a start file that waits four seconds | both tries start a unit, then `SMALL_RUN_START_GATE`, nothing left |
+| `UNPROVEN` | a `systemctl` program that refuses the stop question | `SMALL_RUN_START_STOP_UNPROVEN`, exit 3; one record and one pending file stay, and the case removes them by name |
+| `KEPT` | a live worker, leftovers that the start test is told to keep, then a whole job | the start test starts, the job passes, the leftovers are still there and nothing else is left |
+| `PAUSE` | one bad health answer while the job runs | `PAUSED`, then a second attempt and the end of a clean job |
+| `PAUSE_LATE` | the health page stays bad, then CANCEL | the row stays `PAUSED` for 15 s while the page is still asked; CANCEL ends both rows |
+| `COLD` | a start test, the file cache is dropped, then SUBMIT | a measurement: the first block runs, fails or pauses; both rows final and nothing left |
+
+The two test files of `LATE` and `UNPROVEN` show the refusal codes. They do not show how often such a fault happens.
+
+The driver of C1 ends itself after 24 minutes and that of C2 after 19 minutes, below their step limits of 25 and 20 minutes. When C1 failed, one short step stops its worker and research units before C2 starts and says how many it found.
 
 ## 7. Disk limits on the runner
 
@@ -191,6 +230,40 @@ Lines of stage B. All times are in milliseconds.
 
 The step names are `START`, `SOURCE`, `WORLD`, `PLAN`, `START_ONE`, `WRONG_UNIT`, `WORKER`, `IDLE`, `START_TWO`, `SUBMIT`, `WAIT`, `DATABASE`, `STORAGE`, `STOP`, `END`, `CLEANUP` and `DONE`. The workflow runs stage B only after a passed stage A.
 
+Lines of stage C. Each line of a case starts with `OK`, `WRONG` or `MISSED`. A value that was not reached is `NA`. `UNITS` counts research units and `LEFT` counts leftovers in the storage folder; data set folders and ATR files are not leftovers. Times are in milliseconds.
+
+Lines of stage C1:
+
+| Key | Content |
+| --- | --- |
+| `RH_C1_STATUS` | `PASS` or `FAIL`, the step, the code, the start file, the numbers of cases `OK`, `WRONG` and `MISSED`, and `AGAIN:n` when n cases ran a second time |
+| `RH_C1_SQL` | whether the facts were equal with no job, an open, an ended and a cancelled one (`ZERO`, `OPEN`, `DONE`, `CANCELLED`), equal counts, numbers as numbers and no id, the slowest read |
+| `RH_C1_WAIT` | job, phase, foundation state, attempts, evaluations, steps, reads, reads that met a lock, slowest read, job time, used runtime, the rest, the shortest, median and longest gap between steps, `UNITS`, `LEFT` |
+| `RH_C1_CANCEL` | `BEFORE`, `INSIDE` and `BETWEEN`, each as word/exit/answer/job/foundation/stop reason/attempts/steps/rows with a unit/leftovers/time |
+| `RH_C1_IDLE` | `QUEUED`, `PAUSED` and `RUNNING` in the same form |
+| `RH_C1_STOP` | job, phase, foundation state, diagnostic, attempts, steps, rows with a unit, `UNITS`, `LEFT`, result of the worker unit, time of the stop |
+| `RH_C1_KILLED` | result of the worker unit, job, foundation state, attempts, rows with a unit, lock folders, temporary records, records, readiness files, pending folders, pending files, time to the end of the research unit, lock label of the second worker, the later job, foundation state and stop reason, the time until then and how long it stayed |
+| `RH_C1_LOST` | `BEFORE`: output lines of the killed SUBMIT, job rows, exit and refusal of CANCEL, its lock retries, equal counts, `UNITS`, `LEFT`. `AFTER`: output lines, job rows, job, foundation state, attempts, evaluations, steps, job time, `UNITS`, `LEFT` |
+| `RH_C1_EXISTING` | exit and outcome of the second SUBMIT, same run, equal facts and counts, time, `UNITS`, `LEFT` |
+| `RH_C1_FAULT` | `none`, or the first fault of the stage as in stage B |
+
+The step names of C1 are `START`, `SOURCE`, `WORLD`, the case names in their order, `END`, `CLEANUP` and `DONE`.
+
+Lines of stage C2. A `WRONG` line of a case ends with `WHY:` and its code, unless the line would then pass its length limit.
+
+| Key | Content |
+| --- | --- |
+| `RH_C2_STATUS` | as `RH_C1_STATUS` |
+| `RH_C2_PAUSE` | job, phase, foundation state, attempts of the job and of the foundation row, evaluations, steps, chunk rows, blocks by the rows, blocks seen by the watch, most units at once, rows with a unit, audit events queued, prepared and finished, bad health answers, time of the pause, job time, used runtime, the rest, `UNITS`, `LEFT` |
+| `RH_C2_PAUSE_LATE` | state seen, how long the row stayed, job, attempts, health requests in that time, exit and outcome of CANCEL, both states after it, stop reason, rows with a unit, `UNITS`, `LEFT`, time of CANCEL |
+| `RH_C2_KEPT` | lock label of the worker, exit and time bar of the start test, equal contract hash, tries, job, foundation state, attempts, steps, new data set folders and ATR files, other new names, whether the kept leftovers are still there, `LEFT`, job time |
+| `RH_C2_COLD` | how the first block ended (`FIRST`, `FAILED` or `PAUSED`), the code, time from the claim to the first unit, the first and the second block, both states at the end, `UNITS`, `LEFT` |
+| `RH_C2_DISK`, `RH_C2_LATE`, `RH_C2_UNPROVEN` | exit and refusal of the start test, tries and the code of the last one, units seen, `UNITS`, readiness files, pending files, other leftovers, equal row counts; `RH_C2_DISK` also `CAUSE` (`DEVICE`, `STAT`, `RESOLVE`, `IDENTITY`, `OTHER` or `NA`) |
+| `RH_C2_CLEAN` | after all worlds are closed: research units, state of the worker unit, leftovers that the close of the last world found, new databases, source unchanged |
+| `RH_C2_FAULT` | `none`, or the first fault of the stage as in stage B |
+
+The step names of C2 are `START`, `SOURCE`, `WORLD`, the case names in their order, `END`, `CLEANUP` and `DONE`.
+
 ## 10. Not covered
 
-The server itself: its load, free room, limits, settings, database role, page server and trading worker; the private script and the real Bot; the sealed server tool; trades, stress and final test steps; a power loss or a killed worker; and the recovery steps of [recovery.md](recovery.md).
+The server itself: its load, free room, limits, settings, database role, page server and trading worker; the private script and the real Bot; the sealed server tool; trades, stress and final test steps; a power loss or a restart of the machine; how often a late start, an unproven stop or a pause happens; the release of a row and of the files that a killed worker or an unproven stop left (C1 and C2 only show that they stay); and the recovery steps of [recovery.md](recovery.md).

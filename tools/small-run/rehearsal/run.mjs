@@ -3,9 +3,11 @@
 //
 //   node tools/small-run/rehearsal/run.mjs A
 //   node tools/small-run/rehearsal/run.mjs B     (after A passed; its steps are in stage-b.mjs)
+//   node tools/small-run/rehearsal/run.mjs C1    (after B passed; ends of a job, stage-c1.mjs)
+//   node tools/small-run/rehearsal/run.mjs C2    (after B passed; disturbances, stage-c2.mjs)
 //
 // It runs on a disposable Linux machine only. It prints step names and fixed codes, keeps the output of its
-// child processes in files under RUNNER_TEMP, and writes the result lines to RUNNER_TEMP/rh/A.lines or B.lines
+// child processes in files under RUNNER_TEMP, and writes the result lines of a stage to RUNNER_TEMP/rh/<stage>.lines
 // after every step. The line file is written also when a step fails or the driver is stopped. Exit 0 means PASS.
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
@@ -36,11 +38,12 @@ const say=text=>process.stdout.write('REHEARSAL '+text+'\n');
 const failure=(code,{message=code,log=[]}={})=>Object.assign(new Error(message),{code,log});
 const children=new Set();
 
-/** One child process without a shell, with a time limit and an output cap. It never rejects. */
-function run(file,args,{input='',env=process.env,cwd,timeoutMs=60000,graceMs=0,maxBytes=1048576}={}){
- return new Promise(resolve=>{
+/** One child process without a shell, with a time limit and an output cap. done never rejects. */
+function launch(file,args,{input='',env=process.env,cwd,timeoutMs=60000,graceMs=0,maxBytes=1048576}={}){
+ let child;
+ const ended=new Promise(resolve=>{
   const chunks={out:[],err:[]},sizes={out:0,err:0},timers=[];
-  let child,timedOut=false,done=false;
+  let timedOut=false,done=false;
   const finish=(exit,problem='')=>{
    if(done)return;
    done=true;timers.forEach(clearTimeout);children.delete(child);
@@ -63,7 +66,10 @@ function run(file,args,{input='',env=process.env,cwd,timeoutMs=60000,graceMs=0,m
   child.stdin.on('error',()=>{});
   child.stdin.end(input);
  });
+ // The promise runs its body at once, so child is set here unless the spawn itself threw.
+ return {child,done:ended};
 }
+const run=(...args)=>launch(...args).done;
 
 async function must(code,file,args,options){
  const result=await run(file,args,options);
@@ -356,11 +362,13 @@ async function stageA(env){
 }
 
 const stage=process.argv[2];
-if(stage==='C'){say('NOT_BUILT');process.exitCode=1;}
-else if(stage!=='A'&&stage!=='B'){say('USAGE run.mjs A|B');process.exitCode=1;}
+// The module and the function of each later stage.
+const LATER={B:['./stage-b.mjs','stageB'],C1:['./stage-c1.mjs','stageC1'],C2:['./stage-c2.mjs','stageC2']};
+if(stage!=='A'&&!Object.hasOwn(LATER,stage??'')){say('USAGE run.mjs A|B|C1|C2');process.exitCode=1;}
 else if(process.platform!=='linux'){say('REFUSED NOT_LINUX');process.exitCode=1;}
 else if(stage==='A')await stageA(process.env);
 else{
- const {stageB}=await import('./stage-b.mjs');
- await stageB(process.env,{run,must,checkSource,sourceClean,requireSource,researchUnits,say,failure,children});
+ const [module,name]=LATER[stage];
+ await (await import(module))[name](process.env,
+  {run,launch,must,checkSource,sourceClean,requireSource,researchUnits,say,failure,children});
 }

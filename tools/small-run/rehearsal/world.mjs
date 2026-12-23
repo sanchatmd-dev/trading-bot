@@ -216,13 +216,79 @@ export function storageNames(root){
  return JSON.stringify({names,records});
 }
 
+const RECORDS='.storage-reservations';
+
+const listed=folder=>{
+ try{
+  return fs.readdirSync(folder,{withFileTypes:true}).map(entry=>({name:entry.name,
+   kind:entry.isDirectory()?'DIR':entry.isFile()?'FILE':'OTHER'}))
+   .sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0);
+ }catch(error){
+  if(error.code==='ENOENT'&&path.basename(folder)===RECORDS)return [];
+  throw error;
+ }
+};
+
+// A record with a purpose is a readiness record; a .tmp record is one that never got its final name.
+function recordKind(folder,{name,kind}){
+ if(kind!=='FILE')return 'BAD';
+ if(/^[a-f0-9-]+\.json\.tmp$/.test(name))return 'TEMP';
+ if(!/^[a-f0-9-]+\.json$/.test(name))return 'BAD';
+ try{
+  const value=JSON.parse(fs.readFileSync(path.join(folder,name),'utf8'));
+  return value===null||typeof value!=='object'?'BAD':value.purpose===undefined?'DATA':'READY';
+ }catch{return 'BAD';}
+}
+
+/** The storage folder and its record folder with the kind of each entry, for leftCounts (lines.mjs). */
+export function storageView(root){
+ const folder=path.join(root,RECORDS);
+ return {names:listed(root).filter(entry=>entry.name!==RECORDS),
+  records:listed(folder).map(entry=>({name:entry.name,kind:recordKind(folder,entry)}))};
+}
+
+/** Removes by exact name the lock folders, pending entries and records that are in view and not in before. Data set
+ * folders, ATR files and unknown names stay.
+ */
+export function removeNamed(root,view,before){
+ const added=list=>{
+  const old=new Set(before[list].map(entry=>entry.name));
+  return view[list].filter(entry=>!old.has(entry.name)).map(entry=>entry.name);
+ };
+ for(const name of added('names'))
+  if(name==='.storage-lock'||name.startsWith('.storage-lock.new-')||name.startsWith('.storage-lock.old-')||
+   name.startsWith('.pending-'))fs.rmSync(path.join(root,name),{recursive:true,force:true});
+ for(const name of added('records'))
+  if(/^[a-f0-9-]+\.json(\.tmp)?$/.test(name))fs.rmSync(path.join(root,RECORDS,name),{force:true});
+}
+
 export function deviceNumbers(dev){
  return String(((dev>>8n)&0xfffn)|((dev>>32n)&~0xfffn))+':'+String((dev&0xffn)|((dev>>12n)&~0xffn));
 }
 
 const DISK_VIEW={statDev:target=>fs.statSync(target,{bigint:true}).dev,realpath:target=>fs.realpathSync(target),
  exists:target=>fs.existsSync(target),readText:target=>fs.readFileSync(target,'utf8'),
- statNode:target=>fs.statSync(target,{bigint:true})};
+ statNode:target=>fs.statSync(target,{bigint:true}),list:target=>fs.readdirSync(target)};
+
+/** A whole block device with another number than own, with its node in /dev, or null. A loop device is taken only
+ * when no other one is there. Only its number and node are used: nothing is read from it or written to it.
+ */
+export function otherDisk(own,view=DISK_VIEW){
+ let loop=null;
+ for(const entry of [...view.list('/sys/dev/block')].sort((a,b)=>a.localeCompare(b,'en',{numeric:true}))){
+  try{
+   const folder=view.realpath('/sys/dev/block/'+entry);
+   if(view.exists(path.posix.join(folder,'partition')))continue;
+   const device=view.readText(path.posix.join(folder,'dev')).trim(),devicePath='/dev/'+path.posix.basename(folder);
+   if(!/^\d+:\d+$/.test(device)||device===own.device)continue;
+   const node=view.statNode(devicePath);
+   if(!node.isBlockDevice()||deviceNumbers(node.rdev)!==device)continue;
+   if(!path.posix.basename(folder).startsWith('loop'))return {device,devicePath};
+   loop??={device,devicePath};
+  }catch{/* A device without a node or without its files is not taken. */}
+ }
+ return loop;
+}
 
 /** The whole disk of a folder, as sysfs shows it: its numbers, its node in /dev and whether the folder lies on
  * a partition of it. A view that does not fit gives DEVICE_UNKNOWN.
@@ -323,17 +389,23 @@ export function writeStartFiles({dir,release,interpreter,packages}){
  return {...files,cacheNone,cacheFull};
 }
 
-/** The page that the health gate asks. set(false) makes it answer not ready. */
+/** The page that the health gate asks. set(false) makes it answer not ready; failNext(n) does so for exactly the
+ * next n answers. bad() counts the answers that said not ready.
+ */
 export async function startHealthPage(){
- let ok=true,asked=0;
+ let ok=true,asked=0,failing=0,bad=0;
  const server=http.createServer((request,response)=>{
   if(request.url!=='/healthz'){response.writeHead(404);response.end();return;}
   asked++;
+  const answer=failing>0?false:ok;
+  if(failing>0)failing--;
+  if(!answer)bad++;
   response.writeHead(200,{'content-type':'application/json'});
-  response.end(JSON.stringify({ok,mode:'PAPER_ONLY'}));
+  response.end(JSON.stringify({ok:answer,mode:'PAPER_ONLY'}));
  });
  await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
- return {url:'http://127.0.0.1:'+server.address().port+'/healthz',set:value=>{ok=value;},asked:()=>asked,
+ return {url:'http://127.0.0.1:'+server.address().port+'/healthz',set:value=>{ok=value;},
+  failNext:(count=1)=>{failing=count;},bad:()=>bad,asked:()=>asked,
   close:()=>new Promise(resolve=>{server.closeAllConnections();server.close(()=>resolve());})};
 }
 

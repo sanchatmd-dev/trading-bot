@@ -14,8 +14,10 @@ export const KEYS=Object.freeze({
   ['RH_A_N',300],['RH_A_C',300],['RH_A_CLEAN',80],['RH_A_REFUSE',80],['RH_A_KEPT',160],['RH_A_FAULT',900]],
  B:[['RH_B_STATUS',80],['RH_B_WRONGUNIT',40],['RH_B_WORKER',120],['RH_B_IDLE',60],['RH_B_SUBMIT',80],
   ['RH_B_JOB',120],['RH_B_STEPS',120],['RH_B_TIME',160],['RH_B_STORE',120],['RH_B_STOP',80],['RH_B_FAULT',900]],
- C:[['RH_C_STATUS',80],['RH_C_PAUSE',120],['RH_C_CANCEL',120],['RH_C_STOPRUN',120],['RH_C_DEVICE',80],
-  ['RH_C_GATE',120],['RH_C_UNPROVEN',120],['RH_C_CLEAN',80],['RH_C_FAULT',900]]
+ C1:[['RH_C1_STATUS',120],['RH_C1_SQL',160],['RH_C1_WAIT',240],['RH_C1_CANCEL',400],['RH_C1_IDLE',400],
+  ['RH_C1_STOP',240],['RH_C1_KILLED',400],['RH_C1_LOST',400],['RH_C1_EXISTING',120],['RH_C1_FAULT',900]],
+ C2:[['RH_C2_STATUS',120],['RH_C2_PAUSE',300],['RH_C2_PAUSE_LATE',240],['RH_C2_KEPT',300],['RH_C2_COLD',240],
+  ['RH_C2_DISK',200],['RH_C2_LATE',200],['RH_C2_UNPROVEN',200],['RH_C2_CLEAN',120],['RH_C2_FAULT',900]]
 });
 
 /** The fixed step names of stage A, in their order. */
@@ -62,14 +64,20 @@ export const CODES=Object.freeze([
  'QUANT_IO_STORAGE_DEVICE_MISMATCH','STORAGE_CAPACITY_EXCEEDED','STORAGE_LOCKED','STORAGE_LOCK_LOST',
  'STORAGE_ACCOUNTING_FAILED','STORAGE_UNKNOWN_ARTIFACT','STORAGE_UNSAFE_PATH','STORAGE_BUDGET_CONFIGURATION_REQUIRED',
  'VERIFIED_MARKET_DATA_REQUIRED','MARKET_METADATA_MISMATCH','INSUFFICIENT_OR_GAPPED_RESEARCH_DATASET',
- 'RESEARCH_DATASET_CHANGED'
+ 'RESEARCH_DATASET_CHANGED',
+ // stages C1 and C2
+ 'CASE_WRONG','MOMENT_MISSED','NO_TIME','NO_SECOND_DISK','GATE_NOT_HELD','GATE_PATH_WRONG','NOT_CLEAN','FREEZE_FAILED',
+ 'WORKER_STILL_ACTIVE','ENDED_OTHERWISE','READS_WRONG','FACTS_DIFFER','COUNTS_DIFFER','LEFTOVER_WRONG','CANCEL_WRONG',
+ 'PAUSE_NOT_SEEN','LEASE_NOT_SEEN','JOB_FACTS_AMBIGUOUS','JOB_FACTS_INVALID','SMALL_RUN_CANCEL_NOT_FINAL',
+ 'FOUNDATION_LEASE_LOST','RESEARCH_LEASE_LOST','FOUNDATION_CANCELLED','DATASET_CANCELLED','JOB_DEADLINE_EXCEEDED',
+ 'DEADLINE_EXCEEDED','QUANT_WORKER_FAILED','FOUNDATION_IO_UNRESOLVED'
 ]);
 
 export const code=value=>value===null||value===undefined?'NA':CODES.includes(value)?value:'OTHER';
 export const whole=value=>Number.isFinite(value)?String(Math.max(0,Math.round(value))):'NA';
 const kib=bytes=>Number.isFinite(bytes)?whole(bytes/1024):'NA';
-const equal=value=>value===true?'EQ':value===false?'NE':'NA';
-const flag=value=>value===true?'1':value===false?'0':'NA';
+export const equal=value=>value===true?'EQ':value===false?'NE':'NA';
+export const flag=value=>value===true?'1':value===false?'0':'NA';
 const major=text=>String(text??'').match(/\d+(?:\.\d+)?/)?.[0]??'NA';
 
 /** The pattern that the publish steps of the workflow apply to a value. */
@@ -213,16 +221,20 @@ const WORKER_READY_LINE='Dedicated PostgreSQL Quant research worker started'; //
 const LOCK_LINE=/^Quant research storage lock at startup: ([A-Z_]+)$/m; // quant-research-main.js:71
 const WRONG_UNIT_CODE='QUANT_WORKER_UNIT_UNVERIFIED'; // quant-foundation-recovery.js:97-99
 // storage-budget.js:19
-const LOCK_LABELS=['NOT_NEEDED','ADOPTED','NOT_ELIGIBLE_FORM','NOT_ELIGIBLE_OWNER','OWNER_ALIVE','OWNER_UNKNOWN',
- 'TOKEN_CHANGED','FAILED'];
-const UNIT_STATES=['active','inactive','failed','activating','deactivating','reloading'];
+export const LOCK_LABELS=Object.freeze(['NOT_NEEDED','ADOPTED','NOT_ELIGIBLE_FORM','NOT_ELIGIBLE_OWNER','OWNER_ALIVE',
+ 'OWNER_UNKNOWN','TOKEN_CHANGED','FAILED']);
+export const UNIT_STATES=Object.freeze(['active','inactive','failed','activating','deactivating','reloading']);
 const KILL_MODES=['mixed','control-group','process','none'];
-const UNIT_RESULTS=['success','exit-code','signal','timeout','core-dump','watchdog','resources','start-limit-hit',
- 'oom-kill','protocol'];
-const JOB_STATES=['QUEUED','RUNNING','SUCCEEDED','NO_VALID_CANDIDATE','FAILED','CANCELLED','TIMED_OUT']; // TERMINAL
-const FOUNDATION_STATES=['QUEUED','RUNNING','PAUSED','STOPPING','CANCELLED','SUCCEEDED'];
-const PHASES=['CANDIDATES','PREPARE','CANDIDATE','SENSITIVITY','STRESS','HOLDOUT','COMPLETE'];
-const OUTCOMES=['SUBMITTED','EXISTING','REFUSED','UNKNOWN'];
+export const UNIT_RESULTS=Object.freeze(['success','exit-code','signal','timeout','core-dump','watchdog','resources',
+ 'start-limit-hit','oom-kill','protocol']);
+export const JOB_STATES=Object.freeze(['QUEUED','RUNNING','SUCCEEDED','NO_VALID_CANDIDATE','FAILED','CANCELLED',
+ 'TIMED_OUT']); // TERMINAL
+export const FOUNDATION_STATES=Object.freeze(['QUEUED','RUNNING','PAUSED','STOPPING','CANCELLED','SUCCEEDED']);
+export const PHASES=Object.freeze(['CANDIDATES','PREPARE','CANDIDATE','SENSITIVITY','STRESS','HOLDOUT','COMPLETE']);
+export const OUTCOMES=Object.freeze(['SUBMITTED','EXISTING','REFUSED','UNKNOWN']);
+export const STOP_REASONS=Object.freeze(['LEASE_EXPIRED','CANCELLED','RUNTIME_EXCEEDED','HEALTH_UNAVAILABLE']);
+/** The word of one case: as wanted, another end, or a moment that was not hit. */
+export const CASE_WORDS=Object.freeze(['OK','WRONG','MISSED']);
 /** 3,250 warm-up bars, 1,200 search and 400 validation bars (request sheet, section 1). */
 export const CANDIDATE_END_BAR=4850;
 export const CANDIDATES=21;
@@ -230,7 +242,7 @@ export const CANDIDATES=21;
 export const BLOCKS_PER_CANDIDATE=5;
 export const STOP_LIMIT_MS=90000;
 
-const word=(list,value)=>value===null||value===undefined?'NA':list.includes(value)?value:'OTHER';
+export const word=(list,value)=>value===null||value===undefined?'NA':list.includes(value)?value:'OTHER';
 
 /** The lines of `systemctl show` as an object (quant-foundation-recovery.js:32). */
 export const parseShow=text=>Object.fromEntries(String(text).split(/\r?\n/).filter(line=>line.includes('='))
@@ -384,3 +396,34 @@ export function judgeStop({ms,state,result,units,store}){
  if(units!==0)return 'UNITS_LEFT';
  return store?'NONE':'STORE_CHANGED';
 }
+
+// Stages C1 and C2: what a case left in the storage folder, by the closed name forms of the release
+// (storage-budget.js:8, 13, 22 and 24). Data set folders and ATR files are results, not leftovers.
+const CRASH_LOCK=/^\.storage-lock\.(?:new|old)-[0-9a-f-]{36}$/;
+const PENDING=/^\.pending-(?:[a-f0-9-]+|atr14-[a-f0-9-]+\.json)$/;
+export const LEFT_SUMMED=Object.freeze(['held','locks','temps','records','ready','pendDirs','pendFiles','other',
+ 'removed']);
+
+function nameForm({name,kind}){
+ if(name==='.storage-lock')return 'held';
+ if(kind==='DIR'&&CRASH_LOCK.test(name))return 'locks';
+ if(PENDING.test(name)&&kind!=='OTHER')return kind==='DIR'?'pendDirs':'pendFiles';
+ if(kind==='DIR'&&/^[a-f0-9]{64}$/.test(name))return 'dirs'; // dataset-store.js:107-110
+ if(kind==='FILE'&&/^atr14-[a-f0-9]{64}\.json$/.test(name))return 'atr'; // research-dataset-store.js:64
+ return 'other';
+}
+const RECORD_FORMS=Object.freeze({TEMP:'temps',READY:'ready',DATA:'records',BAD:'other'});
+
+/** What is new or gone between two results of storageView (world.mjs). */
+export function leftCounts(before,after){
+ const counts=Object.fromEntries([...LEFT_SUMMED,'dirs','atr'].map(name=>[name,0]));
+ for(const [list,form] of [['names',nameForm],['records',entry=>RECORD_FORMS[entry.kind]??'other']]){
+  const old=new Set(before[list].map(entry=>entry.name)),now=new Set(after[list].map(entry=>entry.name));
+  for(const entry of after[list])if(!old.has(entry.name))counts[form(entry)]++;
+  counts.removed+=before[list].filter(entry=>!now.has(entry.name)).length;
+ }
+ return counts;
+}
+
+/** All leftovers as one number: every form except the data set folders and the ATR files. */
+export const leftSum=counts=>LEFT_SUMMED.reduce((sum,name)=>sum+counts[name],0);
