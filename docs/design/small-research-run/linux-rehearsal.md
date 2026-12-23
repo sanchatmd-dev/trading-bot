@@ -1,6 +1,6 @@
 # Linux rehearsal of the small research run
 
-Status: **Draft. Nothing here is a permission.** Packages 3 and 4 of the plan. Stage A is written, and stages B and C are not written yet. Nothing in this file has run on a runner yet. No server is used.
+Status: **Draft. Nothing here is a permission.** Packages 3 and 4 of the plan. Stage A is written, and stages B and C are not written yet. Stage A has run on a runner and passed (2026-12-23). The first block of a cold start took about 27 s of the 30 s limit. Later starts are far faster. So the start test makes its tries before a job is submitted. No server is used.
 
 Short names: P2 = the source of release `e579635`, unchanged. Code places are paths in P2. S5 = [checkpoint of 2 October](../../STAGING_STEP5_CHECKPOINT_2026-10-02.md). A **block** is up to 1,000 bars in one Python process. The **start test** runs the first block three times and stores nothing.
 
@@ -58,13 +58,13 @@ Before the first process it checks, without any change:
 
 A slow time does not end the test early. All three tries run, then the refusal is given, and a late ready time is named before a long block. A ready time that was never seen also counts as late.
 
-**Ready time** is the time from the end of the storage reservation to the write time of the ready file. The product returns no times, so the test reads them itself. It also reads, about every 20 ms, the kernel counters of the unit: the first moment with a disk counter line, the CPU time, the throttled time, the bytes read and written, and the number of processes. CPU time is slightly too low, because the last moment is not seen.
+**Ready time** is the time from the end of the storage reservation to the write time of the ready file. The product returns no times, so the test reads them itself. It also reads, about every 20 ms, the kernel counters of the unit: the first moment with a disk counter line, the CPU time, the throttled time, the bytes read and written, and the number of processes. CPU time is slightly too low, because the last moment is not seen. `block_ms` starts after the reservation, so a slow reservation is not in the bar.
 
 | Fault | What can stay | Result |
 | --- | --- | --- |
 | Settings, disk check or reservation | nothing, if the end check agrees | refused; if the end check finds something: unknown |
 | Ready gate, Python fault, time limit; stop proven | nothing: the product removes the file and the record | refused, or only recorded in try 1 |
-| Stop not proven | one record, maybe the ready file, maybe a unit for up to 30 s | unknown; the message ends |
+| Stop not proven | one record, maybe the ready file, maybe the storage lock, maybe a unit for up to 30 s | unknown; the message ends |
 | Stop proven, cleaning failed | one record or file | unknown; the message ends |
 | Database lock lost, or the program is killed | one record, maybe the ready file, maybe the storage lock, maybe a unit for up to 30 s | unknown; the message ends |
 
@@ -72,15 +72,19 @@ The test never deletes a record or a file itself. It proves a clean end with fou
 
 The output is one JSON line. Exit 0 means `STARTED`, exit 2 means `REFUSED` with a clean end, and exit 3 means `UNKNOWN`. It holds counts, times and fixed codes, and no path, unit name, setting, script text or input value. A test build also writes one fixed word to stderr that names the check that refused; the build for the server writes nothing there.
 
-`SMALL_RUN_START_LEFTOVER` with an empty list of tries means that no process ran and that the state before the first process was not clean or could not be read.
+`SMALL_RUN_START_LEFTOVER` with an empty list of tries means that no process ran and that the state before the first process was not clean, could not be read, or changed. An empty list with `_INTERRUPTED` or `SMALL_RUN_TIME_LIMIT` does not prove that no process ran.
 
-The program has 240 s. After a signal or that limit it stops the running call, waits at most 45 s for it, then does the end check for at most 10 s, and closes the database for at most 3 s. A call that has not ended by then counts as a stop that is not proven. The outer limit of the caller must therefore not be below 300 s.
+The end check does not look for Python cache files.
 
-**An important detail.** The product gate opens when the kernel shows read and write counters in the disk line of the unit. With files in memory this line comes from the ready file. With a cold file cache the first disk read may already make this line. So a cold start may pass the gate and still be slow later. This is read from the code (`process-supervisor.js:262-281`) and not measured. The test records both moments.
+The program has 240 s. After a signal or that limit it stops the running call and waits at most 45 s for it. A call that has not ended within those 45 s counts as a stop that is not proven. The counter reading then gets at most 1 s to end. The end check takes at most 10 s, and closing the database at most 3 s.
+
+The outer limit is at least 320 s. After a signal the caller waits at least 60 s before it kills. Any exit other than 0, 2 or 3, no line, or more than one line counts as exit 3.
+
+**An important detail.** The product gate opens when the kernel shows read and write counters in the disk line of the unit. With files in memory this line comes from the ready file. With a cold file cache the first disk read may already make this line. So a cold start may pass the gate and still be slow later. This is read from the code (`process-supervisor.js:262-281`). Stage A on a runner (2026-12-23, passed) measured about 27 s of the 30 s limit for the first block of a cold start. Later starts are far faster. So the start test makes its tries before a job is submitted. The test records both the ready time and the first moment with a disk counter line.
 
 ## 5. Start file
 
-P2 starts `<python> -m robot_quant.research_chunk` with `PYTHONPATH=<release>/quant_lab/src:<release>` in the release folder (`process-supervisor.js:119-121`). The unit does not get the settings of the worker. The packages lie in another folder, so a small start file is needed. It accepts only this one module and this one release path, adds the package folder, switches off the writing of Python cache files, and then becomes the pinned Python program. It takes no value from outside, and another call ends with exit 64. The same function writes the file for the runner and for the server; only the values differ.
+P2 starts `<python> -m robot_quant.research_chunk` with `PYTHONPATH=<release>/quant_lab/src:<release>` in the release folder (`process-supervisor.js:119-121`). The unit does not get the settings of the worker. The packages lie in another folder, so a small start file is needed. It accepts only this one module and this one release path, adds the package folder, switches off the writing of Python cache files, and then becomes the pinned Python program. It takes no path and no code setting from outside, and another call ends with exit 64. The same function writes the file for the runner and for the server; only the values differ.
 
 The old start file on the server accepts only its own Python path (see the handoff of 6 October), so a new one is planned.
 

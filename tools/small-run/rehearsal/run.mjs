@@ -250,7 +250,7 @@ async function stageA(env){
     await must('DROP_FAILED','sync',[]);
     await must('DROP_FAILED','sudo',['-n','sysctl','-w','vm.drop_caches=3']);
    }
-   const result=await program('start-'+name,startText,startFile,300000);
+   const result=await program('start-'+name,startText,startFile,320000);
    if(key)values[key]=startValue(result.report);
    else values.RH_A_S=coldValue(values.RH_A_S??'NA',result.report);
    if(result.report?.plan?.ok===true){

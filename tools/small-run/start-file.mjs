@@ -5,7 +5,7 @@
 // The release starts that program as <program> -m robot_quant.research_chunk, with the two release folders in
 // PYTHONPATH (src/quant-research/process-supervisor.js). The unit does not get the settings of the worker, so
 // the file adds the package folder and switches off the writing of cache files. It accepts no other call and
-// takes no value from outside. The same function writes the file for the rehearsal and for the server.
+// takes no path and no code setting from outside. The same function writes the file for the rehearsal and for the server.
 import {createHash} from 'node:crypto';
 import path from 'node:path';
 
@@ -26,7 +26,7 @@ export function buildStartFile({release,interpreter,packages,cachePrefix=null}={
  const lines=['#!/bin/sh',
   "[ \"$#\" -eq 2 ] && [ \"$1\" = '-m' ] && [ \"$2\" = '"+START_FILE_MODULE+"' ] || exit 64",
   "[ \"${PYTHONPATH:-}\" = '"+releasePath+"' ] || exit 64",
-  'unset PYTHONHOME PYTHONSTARTUP PYTHONPYCACHEPREFIX',
+  'unset PYTHONHOME PYTHONSTARTUP PYTHONPYCACHEPREFIX PYTHONOPTIMIZE PYTHONINSPECT PYTHONWARNINGS',
   "export PYTHONPATH='"+releasePath+':'+packages+"'",
   'export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1',
   ...(cachePrefix===null?[]:["export PYTHONPYCACHEPREFIX='"+cachePrefix+"'"]),

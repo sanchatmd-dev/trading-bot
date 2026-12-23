@@ -357,7 +357,23 @@ test('the test itself never releases and never removes a record',async t=>{
 test('the time limits are the ones of the contract',()=>{
   assert.deepEqual({...library.START_LIMITS},{programMs:240000,settleMs:45000,endCheckMs:10000,sampleMs:20,
     groupQueryMs:100,commandMs:5000,unitSettleMs:2500,unitPollMs:200,readyMs:1500,blockMs:3500,processMs:30000,
-    checkpointBytes:1048576});
+    checkpointBytes:1048576,samplerStopMs:1000});
+});
+
+test('a counter read that never ends does not hold a try',async t=>{
+  const w=await world(t,{steps:[{ms:40},{ms:40},{ms:40}]});
+  let hanging=0;
+  const readFile=(file,...args)=>{
+    if(!String(file).endsWith('io.stat'))return fs.readFile(file,...args);
+    hanging++;
+    return new Promise(()=>{});
+  };
+  const result=await w.start({limits:{samplerStopMs:30},seams:{fsp:{...fs,readFile},
+    run:async(file,args)=>args[1]==='list-units'?{code:0,stdout:''}:{code:0,stdout:'ControlGroup=/app.slice/unit\n'}}});
+  assert.ok(hanging>0);
+  // The hang can come before the sampler saw the ready file, so no time and no bar is judged here.
+  assert.deepEqual(result.tries.map(entry=>[entry.n,entry.ok,entry.released]),[[1,true,true],[2,true,true],[3,true,true]]);
+  assert.deepEqual([result.storage.equal,result.counts_equal],[true,true]);
 });
 
 test('a unit that the manager removes a moment later is no leftover',async t=>{
@@ -507,6 +523,20 @@ test('a signal, the time limit and a crash end the program with one line and exi
   }
 });
 
+test('a PLAN that ends unknown gives exit 3 and starts no test',async()=>{
+  const text=stubbed("throw new Error('started');").replace(SMALL_RUN_START_MAIN,[
+    'planSmallRun=async(input,deps,state)=>{state.exit=3;',
+    " Object.assign(state.report,{ok:false,outcome:'UNKNOWN',refusal:'SMALL_RUN_ROLLBACK_MISSING'});",
+    ' return {report:state.report,held:null};};',
+    SMALL_RUN_START_MAIN].join('\n'));
+  const result=await program(text,PLAN_INPUT);
+  assert.deepEqual([result.code,result.stderr,result.stdout.split('\n').length],[3,'',2]);
+  const output=JSON.parse(result.stdout);
+  assert.deepEqual(Object.keys(output),OUTPUT_KEYS);
+  assert.deepEqual([output.ok,output.outcome,output.refusal,output.tries],
+    [false,'UNKNOWN','SMALL_RUN_ROLLBACK_MISSING',[]]);
+});
+
 test('only a test build writes the word of the refusing check, and never into the line',async()=>{
   const body="return {ok:false,outcome:'REFUSED',refusal:'SMALL_RUN_START_NOT_CLEAN',why:'UNIT_LIST',exit:2,"+
     'tries:[],storage:{},units:{},counts_equal:true};';
@@ -551,7 +581,7 @@ test('the start file accepts one call of one release and takes no value from out
   assert.equal(text,['#!/bin/sh',
     "[ \"$#\" -eq 2 ] && [ \"$1\" = '-m' ] && [ \"$2\" = 'robot_quant.research_chunk' ] || exit 64",
     "[ \"${PYTHONPATH:-}\" = '/srv/release/quant_lab/src:/srv/release' ] || exit 64",
-    'unset PYTHONHOME PYTHONSTARTUP PYTHONPYCACHEPREFIX',
+    'unset PYTHONHOME PYTHONSTARTUP PYTHONPYCACHEPREFIX PYTHONOPTIMIZE PYTHONINSPECT PYTHONWARNINGS',
     "export PYTHONPATH='/srv/release/quant_lab/src:/srv/release:/srv/packages'",
     'export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1',
     "exec '/usr/bin/python3.12' -m robot_quant.research_chunk",''].join('\n'));

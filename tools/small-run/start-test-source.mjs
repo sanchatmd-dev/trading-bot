@@ -20,7 +20,8 @@ import {randomUUID as startUuid} from 'node:crypto';
 const START_VERSION='small-run-start-v1';
 const START_TRIES=3;
 const START_LIMITS=Object.freeze({programMs:240000,settleMs:45000,endCheckMs:10000,sampleMs:20,groupQueryMs:100,
- commandMs:5000,unitSettleMs:2500,unitPollMs:200,readyMs:1500,blockMs:3500,processMs:30000,checkpointBytes:1048576});
+ commandMs:5000,unitSettleMs:2500,unitPollMs:200,readyMs:1500,blockMs:3500,processMs:30000,checkpointBytes:1048576,
+ samplerStopMs:1000});
 const START_ZERO='0'.repeat(64);
 // Codes after which the state is not known: exit 3. Every other refusal code gives exit 2.
 const START_UNKNOWN=['SMALL_RUN_START_STOP_UNPROVEN','SMALL_RUN_START_CLEANUP','SMALL_RUN_START_LEFTOVER',
@@ -286,7 +287,10 @@ async function startTry(context,n){
   .then(answer=>({answer}),error=>({error}));
  const settled=await startSettle(call,signal,limits.settleMs);
  const ended=seams.now();
- await sampler.stop();
+ // A disk read that hangs must not hold back the end check and the line.
+ let bound;
+ await Promise.race([sampler.stop(),new Promise(resolve=>{bound=setTimeout(resolve,limits.samplerStopMs);})]);
+ clearTimeout(bound);
  const error=settled?.error,{ready_ms,row_ms,...counters}=sampler.values;
  const entry={n,ok:false,code:startWord(START_CODES,error?.code),
   phase:startWord(START_PHASES,error?.ioDiagnostic?.phase),cause:startWord(START_CAUSES,error?.ioDiagnostic?.cause),
@@ -457,7 +461,7 @@ async function runSmallRunStartProgram(){
   print();
   if(deps){
    let bound;
-   // 240 s, 45 s, 10 s and these 3 s stay below the outer limit of 300 s of the caller.
+   // 240 s, 45 s, 1 s for the sampler, 10 s and these 3 s stay below the outer limit of 320 s of the caller.
    try{await Promise.race([deps.close(),new Promise(resolve=>{bound=setTimeout(resolve,3000);})]);}catch{}
    clearTimeout(bound);
   }

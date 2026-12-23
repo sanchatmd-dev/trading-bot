@@ -170,6 +170,11 @@ The start test (package 4, `tools/small-run/start-test-source.mjs`, design in [l
 | 2 | `REFUSED` | a refusal of PLAN (C10), `SMALL_RUN_INPUT_INVALID` | no process was started |
 | 2 | `REFUSED` | `SMALL_RUN_START_ENVIRONMENT`, `_NOT_CLEAN` | no process was started; the settings, the owner of the storage folder or the clean start did not fit |
 | 2 | `REFUSED` | `SMALL_RUN_START_STORAGE`, `_GATE`, `_PROCESS`, `_RESPONSE`, `_READY_SLOW`, `_BLOCK_SLOW` | the test failed or was too slow; the end check found nothing left |
-| 3 | `UNKNOWN` | `SMALL_RUN_START_STOP_UNPROVEN`, `_CLEANUP`, `_LEFTOVER`, `_INTERRUPTED`, `SMALL_RUN_TIME_LIMIT`, `SMALL_RUN_FAILED` | something may be left; the message ends. `_LEFTOVER` with an empty list of tries means that the state before the first process could not be read |
+| 3 | `UNKNOWN` | `SMALL_RUN_START_STOP_UNPROVEN`, `_CLEANUP`, `_LEFTOVER`, `_INTERRUPTED`, `SMALL_RUN_TIME_LIMIT`, `SMALL_RUN_FAILED` | something may be left; the message ends. `_LEFTOVER` with an empty list of tries: no process ran; the state before was not clean, could not be read, or changed. An empty list with `_INTERRUPTED` or `SMALL_RUN_TIME_LIMIT` does not prove that no process ran |
+| 3 | `UNKNOWN` | `SMALL_RUN_ROLLBACK_MISSING`, `SMALL_RUN_COUNTS_CHANGED` | PLAN did not prove its rollback; no evaluator process was started, but a job row may exist; the message ends; read the key |
 
-`SMALL_RUN_START_INTERRUPTED` stands for a signal, a lost database lock or an error outside the test. No line at all counts as exit 3. The outer time limit of the caller must be above 300 s.
+`SMALL_RUN_FAILED` has exit 2 from PLAN and exit 3 from the start test. `SMALL_RUN_START_INTERRUPTED` stands for a signal, a lost database lock or an error outside the test.
+
+The outer limit is at least 320 s. After a signal the caller waits at least 60 s before it kills. Any exit other than 0, 2 or 3, no line, or more than one line counts as exit 3.
+
+The end check does not look for Python cache files. So the caller compares SHA-256, owner and mode of the start file with the expected file directly before the start test, and counts cache folders of the release before and after.
