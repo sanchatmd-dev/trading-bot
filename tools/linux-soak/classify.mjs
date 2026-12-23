@@ -18,29 +18,52 @@ const RECORD=/^[a-f0-9-]+\.json$/;
 const RECORD_TMP=/^[a-f0-9-]+\.json\.tmp$/;
 const KNOWN_DATA=/^(?:[a-f0-9]{64}|atr14-[a-f0-9]{64}\.json|atr14-v2-[a-f0-9]{64})$/;
 export const READINESS_PURPOSE='quant-io-readiness-v1';
+// The two forms of a published set: a data set folder and a folder of ATR14 chunks.
+const RAW_SET=/^[a-f0-9]{64}$/;
+const SIDE_SET=/^atr14-v2-[a-f0-9]{64}$/;
+// The forms that a job can add to the store and that set csweep removes before the next job.
+const LEFT_FOLDER=new RegExp(`^(?:\\.storage-lock\\.(?:new|old)-${UUID}|[a-f0-9]{64}|atr14-v2-[a-f0-9]{64})$`);
+const LEFT_SIDECAR=new RegExp(`^\\.pending-atr14-${UUID}\\.json$`);
+const LEFT_RECORD=new RegExp(`^${UUID}\\.json(?:\\.tmp)?$`);
+
+/**
+ * True when set csweep may remove this new entry. `type` is 'file' or 'dir'; a link has neither. `ledger` says that
+ * the entry is in the reservation folder.
+ */
+export function removable(name,type,ledger=false){
+  if(ledger)return type==='file'&&LEFT_RECORD.test(name);
+  if(type==='dir')return PENDING_UUID.test(name)||LEFT_FOLDER.test(name);
+  return type==='file'&&(PENDING_UUID.test(name)||LEFT_SIDECAR.test(name));
+}
 
 const sizeClass=size=>size===0?'0':size===4096?'4096':size<4096?'small':'other';
 
 /**
- * Sorts the entries of a storage root. `root` is [{name,type:'file'|'dir'|'other',size}] and `ledger` is
+ * Sorts the entries of a storage root. `root` is [{name,type:'file'|'dir'|'other',size,manifest}] and `ledger` is
  * [{name,record}] for the reservation folder, where record is null when the file could not be read as JSON.
+ * `manifest` says whether an atr14-v2 folder holds its manifest.json, which is written last.
  */
 export function storeSummary({root,ledger}){
   const summary={readinessRecords:[],datasetRecords:[],readinessFiles:[],readinessFileSizes:[],datasetPending:[],
-    lock:false,classes:[]};
+    lock:false,classes:[],crashNew:0,crashOld:0,raw:[],side:[],sidePart:[],tmpAlone:[],tmpPair:[]};
   const odd=name=>{if(!summary.classes.includes(name))summary.classes.push(name);};
-  const named=new Set();
+  const named=new Set(),listed=new Set(ledger.map(item=>item.name));
   for(const {name,record} of ledger){
-    if(RECORD_TMP.test(name)){odd('TMP');continue;}
+    if(RECORD_TMP.test(name)){
+      // A pair is a record that already has its final name too.
+      odd('TMP');summary[listed.has(name.slice(0,-'.tmp'.length))?'tmpPair':'tmpAlone'].push(name);continue;
+    }
     if(!RECORD.test(name)||!record||typeof record!=='object'){odd('UNKNOWN');continue;}
     if(record.purpose===READINESS_PURPOSE)summary.readinessRecords.push(name);
     else{summary.datasetRecords.push(name);named.add(record.pendingName);}
   }
-  for(const {name,type,size} of root){
+  for(const {name,type,size,manifest} of root){
     if(name==='.database-owner.json'||name==='.storage-reservations')continue;
     if(name==='.storage-lock'){summary.lock=true;continue;}
-    if(LOCK_CRASH.test(name)){odd('CRASHNAME');continue;}
-    if(name.endsWith('.json.tmp')){odd('TMP');continue;}
+    if(LOCK_CRASH.test(name)){
+      odd('CRASHNAME');summary[name.startsWith('.storage-lock.new-')?'crashNew':'crashOld']++;continue;
+    }
+    if(name.endsWith('.json.tmp')){odd('TMP');summary.tmpAlone.push(name);continue;}
     if(name.startsWith('.pending-')){
       if(type==='file'&&PENDING_UUID.test(name)){
         summary.readinessFiles.push(name);summary.readinessFileSizes.push(sizeClass(size));
@@ -48,9 +71,36 @@ export function storeSummary({root,ledger}){
       else odd(type==='dir'&&PENDING_UUID.test(name)?'ORPHAN_FOLDER':'PENDING_OTHER');
       continue;
     }
+    if(RAW_SET.test(name))summary.raw.push(name);
+    else if(SIDE_SET.test(name)){summary.side.push(name);if(manifest!==true)summary.sidePart.push(name);}
     if(!KNOWN_DATA.test(name))odd('UNKNOWN');
   }
   return summary;
+}
+
+/** The published sets and .json.tmp records that are in `after` but were not in `before`, as numbers. */
+export function leftSince(before,after){
+  const added=(list,was=list)=>{
+    const old=new Set(before[was]);
+    return after[list].filter(name=>!old.has(name)).length;
+  };
+  // A folder without manifest is new when its name is new.
+  return {rawNew:added('raw'),sideNew:added('side'),sidePart:added('sidePart','side'),tmpAlone:added('tmpAlone'),
+    tmpPair:added('tmpPair')};
+}
+
+/** The leak items that are findings of set csweep and no leak there. */
+const FINDING_ITEMS=['store_CRASHNAME','store_TMP'];
+export const findingOnly=items=>items.length>0&&items.every(item=>FINDING_ITEMS.includes(item));
+
+/** The forms that one stop of set csweep left in the store. */
+export function leftForms({newRecords=0,crashNew=0,crashOld=0,tmpAlone=0,tmpPair=0,rawNew=0,sideNew=0,
+  leakItems:items=[]}){
+  const crash=crashNew+crashOld,tmp=tmpAlone+tmpPair,committed=rawNew+sideNew;
+  const forms=[newRecords,crash,tmp,committed].filter(count=>count>0).length;
+  const other=items.some(item=>!FINDING_ITEMS.includes(item));
+  return {crash,tmp,committed,todayOk:!crash&&!tmp&&!committed&&!other&&newRecords<=2,clean:!forms&&!items.length,
+    twoForms:forms>=2,other};
 }
 
 /** The dataset records and pending items that are in `after` but were not in `before`. */
@@ -173,8 +223,13 @@ export const passed=verdict=>verdict==='PASS'||verdict==='PASS_WITH_EARLY_STOP';
 export const SWEEP_OFFSETS=Object.freeze([0,50,100,150,200,300,400,500,600,800,1000,1250,1500,2000,2500,3000]);
 export const CELL_MINIMUM=10,CELLS_MINIMUM=10;
 
+/** Set csweep: the moments of the cancel in ms after the run start, one per cell. */
+export const CSWEEP_OFFSETS=Object.freeze([100,150,170,190,210,230,250,270,290,310,330,360,400,500,1000,3000]);
+/** The moments of the cells of a set with cells. */
+export const delaysOf=set=>set==='csweep'?CSWEEP_OFFSETS:SWEEP_OFFSETS;
+
 /** The cell of a cycle. Each shard starts 8 cells further on. */
-export const sweepCell=(index,shard)=>(index+(shard-1)*8)%SWEEP_OFFSETS.length;
+export const sweepCell=(index,shard,offsets=SWEEP_OFFSETS)=>(index+(shard-1)*8)%offsets.length;
 
 /** The cells that hold enough stops of a started unit whose job was still running, neither ended nor early. */
 export const liveCells=cells=>cells.filter(cell=>cell.live>=CELL_MINIMUM).length;
@@ -185,6 +240,29 @@ export function sweepVerdict({done=true,leaks,deviations,broken,cells}){
   if(broken>0)return 'BROKEN';
   if(!done)return 'NOT_DONE';
   return cells.some(cell=>cell.n<CELL_MINIMUM)||liveCells(cells)<CELLS_MINIMUM?'SMALL_N':'PASS';
+}
+
+/** The rule of set sweep, where `leaks` leaves out the findings: crash names and .json.tmp records alone. */
+export function csweepVerdict(counted){
+  const word=sweepVerdict(counted);
+  return word==='PASS'?'MEASURED':word;
+}
+
+/**
+ * A cancel found the job already over: its answer was a final state and the final row shows the same, after one
+ * attempt and with no diagnostic. The answer STOPPING never says that, whatever the row shows later.
+ */
+export const overAfterCancel=({answer,after})=>(answer==='CANCELLED'||answer==='SUCCEEDED')&&
+  after.status===answer&&after.attempts===1&&!after.diagnostic;
+
+/**
+ * The first thing that is wrong with a cancel, or null. `ended` says that the job left RUNNING and STOPPING in time
+ * and `after` is its row then. A job that was over gets no judgement of its answer or of its end.
+ */
+export function cancelProblem({over,answer,ended,after}){
+  if(over)return null;
+  if(answer!=='STOPPING')return 'answer';
+  return !ended||after.status!=='CANCELLED'||after.diagnostic||after.hasResult?'end':null;
 }
 
 const bad=record=>!!record&&(record.leakItems.length>0||!!record.deviation||!!record.broken);

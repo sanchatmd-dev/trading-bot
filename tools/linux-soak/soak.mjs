@@ -1,6 +1,6 @@
 // Entry point of the Linux soak.
 //
-//   node tools/linux-soak/soak.mjs <smoke|plain|control|sweep> --minutes <n> --release <dir> --dir <dir>
+//   node tools/linux-soak/soak.mjs <smoke|plain|control|sweep|csweep> --minutes <n> --release <dir> --dir <dir>
 //     --sysctl-before <file> [--shard <n>]
 //
 // It writes <dir>/result.txt from the first second on and rewrites it after every set-up part and every cycle,
@@ -12,21 +12,22 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
-import {asDay,controlVerdict,isBad,kindVerdict,leakLabel,liveCells,MARGIN_FLOOR_MS,MINIMUM,passed,percentile,
-  smokeVerdict,SWEEP_OFFSETS,sweepCell,sweepVerdict} from './classify.mjs';
+import {asDay,controlVerdict,CSWEEP_OFFSETS,csweepVerdict,delaysOf,findingOnly,isBad,kindVerdict,leakLabel,leftForms,
+  liveCells,MARGIN_FLOOR_MS,MINIMUM,passed,percentile,smokeVerdict,SWEEP_OFFSETS,sweepCell,sweepVerdict}
+  from './classify.mjs';
 import {actAndStop,FAST_WAITS,fullCycle,shortCycle,startWorker,stopWorker,STRICT_WAITS} from './cycle.mjs';
 import {assertRunner,bounded,coded,daemonReload,diskOf,environmentText,healthPage,isExt4,must,readTree,resetFailed,
   run,sleep,stopUnits,unitText,userControllers,userUnitDir,writePrivate} from './host.mjs';
 import {caseGroup,recordTokens,render,SETS,tellingLines} from './lines.mjs';
 import {benchRegistration,productUnits} from './observe.mjs';
-import {createWorld,databaseUrlFor,IO_BYTES_PER_SECOND,loadRelease,workerEnvironment,writeSettings}
-  from './world.mjs';
+import {cleanStore,createWorld,databaseUrlFor,IO_BYTES_PER_SECOND,loadRelease,rememberStore,workerEnvironment,
+  writeSettings} from './world.mjs';
 
 const WORKER='linux-soak-worker.service';
 const HERE=path.dirname(fileURLToPath(import.meta.url));
 const BENCH_UNITS=200,SHORTS_PER_FULL=10,CYCLE_ROOM_MS=120000,CYCLE_LIMIT_MS=480000;
 const LEAKS_TO_STOP=5,BROKEN_IN_A_ROW=3,DATASET_LEFTOVERS=20;
-const HEALTH_MINIMUM_MS={smoke:6000,control:6000,plain:1000,sweep:1000};
+const HEALTH_MINIMUM_MS={smoke:6000,control:6000,plain:1000,sweep:1000,csweep:1000};
 
 export function parseArgs(argv){
   const [set,...rest]=argv,args={set,minutes:0};
@@ -44,42 +45,97 @@ export function parseArgs(argv){
   }
   if(!Object.hasOwn(SETS,args.set)||!args.release||!args.dir||!args.sysctlBefore||!(args.minutes>=0))
     throw coded('USAGE',
-      'Usage: soak.mjs <smoke|plain|control|sweep> --minutes n --release dir --dir dir --sysctl-before file [--shard n]');
-  // Only set sweep reads the shard: it says at which cell the set starts.
-  if(args.set==='sweep')args.shard??=1;
+      'Usage: soak.mjs <smoke|plain|control|sweep|csweep> --minutes n --release dir --dir dir --sysctl-before file '+
+      '[--shard n]');
+  // Only the sets with cells read the shard: it says at which cell the set starts.
+  if(args.set==='sweep'||args.set==='csweep')args.shard??=1;
   return args;
 }
 
 // `live` counts the stops of a started unit whose job neither had ended nor was stopping by itself before the
 // signal; it decides the verdict.
-const blankCell=()=>({seen:0,n:0,spawned:0,live:0,over:0,early:0,leak:0,dsleft:0,rel:0,offsets:[],stopMs:[]});
+const blankCell=()=>({seen:0,n:0,spawned:0,live:0,over:0,early:0,leak:0,dsleft:0,ok:0,com:0,rel:0,offsets:[],
+  stopMs:[]});
 
-export const blankState=()=>({env:{},setup:{},stage:{word:'guard',cycle:0},fault:null,j1:null,j2:null,tries:0,
+// What set csweep counts for LS_LEFT, over the same stops as LS_CRASH.
+const blankLeft=()=>({n:0,todayOk:0,clean:0,rec:0,crash:0,tmpAlone:0,tmpPair:0,raw:0,side:0,sidePart:0,rawOnly:0,
+  twoForms:0,maxRaw:0,maxSide:0,maxCrash:0,maxTmp:0,other:0});
+
+// What set csweep counts for LS_CRASH. `records` are the records with a lock crash name.
+const blankCrash=()=>({stops:0,new:0,old:0,records:0,adopted:0,ds0:0,ds1:0,ds2:0,withDs:0,settled:0,charged:0,
+  runMs:[]});
+
+export const blankState=set=>({set,env:{},setup:{},stage:{word:'guard',cycle:0},fault:null,j1:null,j2:null,tries:0,
   restart:null,stores:{},smoke:{},counts:{full:0,short:0,term:0,cancel:0,restart:0,broken:0,dev:0,late:0,worlds:0,
     miss:0,at_none:0,at_intent:0,at_spawned:0,at_released:0},leaks:{},cases:{},proof:{proofs:{},stages:{}},
   rate:{term:{leaks:0,n:0},cancel:{leaks:0,n:0},early:0,nospawn:0},offsets:{term:[],cancel:[]},
   reg:{bench:[],show:[],cycles:[],margins:[]},stopMs:[],first:null,asday:0,cycles:0,verdict:null,ca:null,cb:null,
-  control:null,cells:SWEEP_OFFSETS.map(blankCell),sweep:null});
+  control:null,cells:SWEEP_OFFSETS.map(blankCell),crash:blankCrash(),left:blankLeft(),sweep:null});
 
-/** Adds one record of set sweep to the cell of its delay. */
+// The job reached its moment: the signal or the cancel was sent, or it had ended and so got no cancel.
+const reached=record=>record.offsetMs!==null||(record.kind==='cancel'&&record.over===true);
+
+/** Adds one record of set csweep to the counters of LS_CRASH. */
+function tallyCrash(crash,record){
+  const fresh=record.crashNew??0,old=record.crashOld??0;
+  crash.new+=fresh;crash.old+=old;
+  if(fresh+old)crash.records++;
+  // The rest is about cancels of a started unit whose job was not over.
+  if(!reached(record)||record.over||!record.spawned)return;
+  crash.stops++;
+  if(record.terminal?.stop?.lockBreak==='ADOPTED')crash.adopted++;
+  crash['ds'+Math.min(record.newRecords,2)]++;
+  if(record.newRecords>0&&fresh+old)crash.withDs++;
+  if(record.terminal?.proof==='MEASURED_FINAL_SETTLED')crash.settled++;
+  if(record.terminal?.proof==='UNKNOWN_FINAL_CHARGED')crash.charged++;
+  if(Number.isFinite(record.runMs))crash.runMs.push(record.runMs);
+}
+
+/** Adds one stop of set csweep to the counters of LS_LEFT and of its cell. */
+function tallyLeft(left,cell,record){
+  const forms=leftForms(record),{newRecords=0,rawNew=0,sideNew=0,sidePart=0,tmpAlone=0,tmpPair=0}=record;
+  left.n++;
+  for(const [name,seen] of Object.entries({todayOk:forms.todayOk,clean:forms.clean,rec:newRecords>0,
+    crash:forms.crash>0,tmpAlone:tmpAlone>0,tmpPair:tmpPair>0,raw:rawNew>0,side:sideNew>0,sidePart:sidePart>0,
+    rawOnly:rawNew>0&&!sideNew,twoForms:forms.twoForms,other:forms.other}))if(seen)left[name]++;
+  for(const [name,value] of Object.entries({maxRaw:rawNew,maxSide:sideNew,maxCrash:forms.crash,maxTmp:forms.tmp}))
+    left[name]=Math.max(left[name],value);
+  if(forms.todayOk)cell.ok++;
+  if(forms.committed)cell.com++;
+}
+
+/** Adds one record of a set with cells to the cell of its delay. */
 function tallyCell(state,record){
-  const cell=state.cells[SWEEP_OFFSETS.indexOf(record.delayMs)];
+  const cell=state.cells[delaysOf(state.set).indexOf(record.delayMs)];
   if(!cell)return;
+  if(state.set==='csweep')tallyCrash(state.crash,record);
   cell.seen++;
   if(record.leakItems.length)cell.leak++;
   if(record.newRecords>0)cell.dsleft++;
-  // The rest is about stops with a signal.
-  if(record.offsetMs===null)return;
+  // The rest is about stops that reached their moment.
+  if(!reached(record))return;
   cell.n++;
-  cell.offsets.push(record.offsetMs);
+  if(record.offsetMs!==null)cell.offsets.push(record.offsetMs);
   if(record.over)cell.over++;
   if(record.early)cell.early++;
   if(record.launchAtSignal==='RELEASED')cell.rel++;
   if(!record.spawned)return;
   cell.spawned++;
+  if(state.set==='csweep'&&!record.over)tallyLeft(state.left,cell,record);
   if(!record.over&&!record.early)cell.live++;
   if(Number.isFinite(record.terminal?.stop?.stopMs))cell.stopMs.push(record.terminal.stop.stopMs);
 }
+
+/** In set csweep a stop that left only crash names or .json.tmp records behind is what the set measures. */
+export const isFinding=(set,record)=>set==='csweep'&&findingOnly(record.leakItems);
+/** A record that counts toward the end of a set after LEAKS_TO_STOP leaking cycles. */
+export const countsToStop=(set,record)=>record.leakItems.length>0&&!isFinding(set,record);
+/** A record that LS_FAULT tells about: a finding only when something else was wrong with it too. */
+export const reportable=(set,record)=>isBad(record)&&
+  !(isFinding(set,record)&&!record.deviation&&!record.broken);
+/** A real leak, a deviation or a broken cycle asks for a new world; a finding of set csweep does not. */
+export const needsNewWorld=(set,records)=>
+  records.some(record=>!!record.deviation||!!record.broken||countsToStop(set,record));
 
 const add=(object,name)=>{object[name]=(object[name]??0)+1;};
 const AT_SIGNAL={INTENT_RECORDED:'at_intent',STARTING:'at_intent',SPAWNED:'at_spawned',RELEASED:'at_released'};
@@ -99,20 +155,23 @@ export function tally(state,cycle){
   for(const record of records){
     // A cycle that failed before the signal counts only when its job left something behind.
     if(record.broken&&!record.leakItems.length)continue;
-    const {kind}=record,acted=record.offsetMs!==null;
+    const {kind}=record,acted=reached(record);
     if(record.late)state.counts.late++;
     if(record.miss)state.counts.miss++;
     if(acted){
       state.counts[kind]++;
-      if(!record.late)state.offsets[kind].push(record.offsetMs);
+      if(!record.late&&record.offsetMs!==null)state.offsets[kind].push(record.offsetMs);
       if(kind==='term')add(state.counts,AT_SIGNAL[record.launchAtSignal]??'at_none');
     }
     if(record.leakItems.length){
-      state.rate[kind].leaks++;
+      // A finding is no leak of the rate or of the verdict.
+      const finding=isFinding(state.set,record);
+      if(!finding)state.rate[kind].leaks++;
       for(const item of record.leakItems)add(state.leaks,item.startsWith('store_')?'store':item);
       add(state.cases,caseGroup(record.label));
       state.leaks.firstRecordFrom??=record.recordFrom??undefined;
-      state.first??={cycle:state.stage.cycle,record};
+      // LS_FIRST shows the first leak; a finding gives way to a later real one.
+      if(!state.first||(state.first.finding&&!finding))state.first={cycle:state.stage.cycle,record,finding};
     }
     if(acted&&record.spawned)state.rate[kind].n++;
     if(acted&&kind==='term'){
@@ -146,13 +205,14 @@ export function conclude(set,state,{done,failedPart=null}){
     state.control={verdict,a:state.ca?.label,b:state.cb?.label};
     return verdict==='CONTROL_OK';
   }
-  if(set==='sweep'){
-    const verdict=sweepVerdict({done,leaks:state.rate.term.leaks,deviations:state.counts.dev,
+  if(set==='sweep'||set==='csweep'){
+    const rate=state.rate[set==='sweep'?'term':'cancel'];
+    const verdict=(set==='sweep'?sweepVerdict:csweepVerdict)({done,leaks:rate.leaks,deviations:state.counts.dev,
       broken:state.counts.broken+(failedPart?1:0),cells:state.cells});
-    state.sweep={verdict,n:state.rate.term.n,cells:liveCells(state.cells),
-      over:state.cells.reduce((sum,cell)=>sum+cell.over,0),early:state.rate.early,asday:state.asday,
-      cycles:state.cycles};
-    return verdict==='PASS';
+    state.sweep={verdict,n:rate.n,cells:liveCells(state.cells),
+      over:state.cells.reduce((sum,cell)=>sum+cell.over,0),early:state.rate.early,crash:state.crash.records,
+      asday:state.asday,cycles:state.cycles};
+    return verdict===(set==='sweep'?'PASS':'MEASURED');
   }
   // No margin at all counts as a low one: nothing shows that a start kept clear of the end of the window.
   const lowMargin=!state.reg.margins.length||Math.min(...state.reg.margins)<MARGIN_FLOOR_MS;
@@ -175,7 +235,7 @@ function tailSync(file){
 }
 
 export async function main(argv,{env=process.env,platform=process.platform}={}){
-  const args=parseArgs(argv),{set}=args,state=blankState();
+  const args=parseArgs(argv),{set}=args,state=blankState(set);
   // The real path of the work folder: the product refuses a storage root below a link.
   fsSync.mkdirSync(path.resolve(args.dir),{recursive:true,mode:0o700});
   const dir=fsSync.realpathSync(path.resolve(args.dir));
@@ -219,7 +279,7 @@ export async function main(argv,{env=process.env,platform=process.platform}={}){
     }
   };
 
-  const fast=set==='plain'||set==='sweep';
+  const fast=set==='plain'||set==='sweep'||set==='csweep';
   const ctx={world:null,unit:WORKER,logFile,waits:fast?FAST_WAITS:STRICT_WAITS,fault,showMs:()=>
     state.reg.show.length?percentile(state.reg.show,95):null,
     step:word=>{current=word;state.stage={word,cycle:state.stage.cycle};}};
@@ -251,7 +311,8 @@ export async function main(argv,{env=process.env,platform=process.platform}={}){
     });
     const world=await createWorld({release,adminUrl:env.TEST_DATABASE_URL,databaseName,storeRoot,
       capacityFile:files.capacity,part});
-    return Object.assign(world,{base});
+    // Set csweep starts every job from the store as it is now: with the raw data set, before the first job.
+    return Object.assign(world,{base,kept:set==='csweep'?await rememberStore(storeRoot):null});
   };
 
   const dropWorld=async()=>{
@@ -278,17 +339,32 @@ export async function main(argv,{env=process.env,platform=process.platform}={}){
     await stopAll();
   };
   const newWorld=async()=>{ctx.step('newworld');await dropWorld();ctx.world=await buildWorld();};
+  /** Set csweep, with the worker stopped: the store of the set-up again. False asks for a new world. */
+  const restore=async()=>{
+    ctx.step('cleanup');
+    let left;
+    try{left=await cleanStore(ctx.world.kept);}
+    catch(error){left=[error.code??error.name];console.error(error);}
+    // A note for LS_FAULT only: the world is replaced. A leak or a deviation later takes its place.
+    if(left.length)state.fault??={soft:true,minor:true,step:'cleanup',name:'Store',code:'NOT_RESTORED',
+      message:left.join(','),log:[]};
+    return !left.length;
+  };
   const cycleOf=promise=>bounded(promise,CYCLE_LIMIT_MS,'CYCLE_TIMEOUT');
   const report=(records)=>{
-    const bad=records.find(record=>record&&isBad(record));
+    const bad=records.find(record=>record&&reportable(set,record));
     // The leaks of set control are wanted, and its errors reach fault() themselves.
-    if(set!=='control'&&bad&&!state.fault){
+    if(set!=='control'&&bad&&(!state.fault||state.fault.minor)){
       const word=bad.deviation??bad.broken??bad.label;
-      // Set sweep has no line for one stop, so a deviation word alone would not say what was seen.
+      // A set with cells has no line for one stop, so a deviation word alone would not say what was seen.
       // The last three tokens of a record (reason, clean, cause) go first, because a long message loses its end.
-      const tokens=set==='sweep'?recordTokens(bad):[];
-      const message=set==='sweep'?[`delay_${bad.delayMs}`,`over_${bad.over?'yes':'no'}`,`lines_${bad.terminalCount}`,
-        ...tokens.slice(-3),...tokens.slice(0,-3)].join(','):'';
+      const cells=set==='sweep'||set==='csweep';
+      const tokens=cells?recordTokens(bad):[];
+      // pickTerminal has already held the lock word against its list.
+      const lock=set==='csweep'?[`lockbreak_${bad.terminal?.stop?.lockBreak??'none'}`,`new_${bad.crashNew}`,
+        `old_${bad.crashOld}`]:[];
+      const message=cells?[`delay_${bad.delayMs}`,`over_${bad.over?'yes':'no'}`,`lines_${bad.terminalCount}`,
+        ...lock,...tokens.slice(-3),...tokens.slice(0,-3)].join(','):'';
       state.fault={soft:true,step:current,name:bad.broken?'Broken':bad.deviation?'Deviation':'Leak',code:word,message,
         log:tailSync(logFile)};
     }
@@ -380,11 +456,12 @@ export async function main(argv,{env=process.env,platform=process.platform}={}){
       conclude(set,state,{done:false});
       write();
       brokenInRow=records.some(record=>record.broken)?brokenInRow+1:0;
-      if(records.some(record=>record.leakItems.length))leaks++;
+      if(records.some(record=>countsToStop(set,record)))leaks++;
       if(records.some(record=>record.fatal)||brokenInRow>=BROKEN_IN_A_ROW||leaks>=LEAKS_TO_STOP)break;
       const full=records.some(record=>record.datasetTotal>=DATASET_LEFTOVERS);
-      if(records.some(isBad)){await cleanUp([cycle.j1,cycle.j2]);await newWorld();}
-      else if(full)await newWorld();
+      const renew=needsNewWorld(set,records);
+      if(records.some(isBad))await cleanUp([cycle.j1,cycle.j2]);
+      if(renew||full||(set==='csweep'&&!await restore()))await newWorld();
     }
   };
 
@@ -399,7 +476,11 @@ export async function main(argv,{env=process.env,platform=process.platform}={}){
     await rounds(index=>index%(SHORTS_PER_FULL+1)===0?fullCycle(ctx):shortCycle(ctx));
   };
 
-  const sweep=()=>rounds(index=>shortCycle(ctx,{delayMs:SWEEP_OFFSETS[sweepCell(index,args.shard)]}));
+  // One cycle is one stop at the moment of its cell: no second job and no restart.
+  const atMoments=(offsets,kind)=>rounds(index=>
+    shortCycle(ctx,{delayMs:offsets[sweepCell(index,args.shard,offsets)]},kind));
+  const sweep=()=>atMoments(SWEEP_OFFSETS,'term');
+  const csweep=()=>atMoments(CSWEEP_OFFSETS,'cancel');
 
   try{
     await part('guard',async()=>{
@@ -418,7 +499,7 @@ export async function main(argv,{env=process.env,platform=process.platform}={}){
   let ok=false;
   try{
     await setUp();
-    await {smoke,control,plain,sweep}[set]();
+    await {smoke,control,plain,sweep,csweep}[set]();
     ctx.step('end');
     ok=conclude(set,state,{done:true});
   }catch(error){
@@ -434,5 +515,10 @@ export async function main(argv,{env=process.env,platform=process.platform}={}){
   return ok?0:1;
 }
 
-if(process.argv[1]&&import.meta.url===pathToFileURL(fsSync.realpathSync(process.argv[1])).href)
+/** True when node was started with this file. A path that cannot be resolved is another program, no error. */
+export function startedAsCommand(invoked=process.argv[1]){
+  try{return !!invoked&&import.meta.url===pathToFileURL(fsSync.realpathSync(invoked)).href;}catch{return false;}
+}
+
+if(startedAsCommand())
   main(process.argv.slice(2)).then(code=>process.exit(code),error=>{console.error(error);process.exit(1);});

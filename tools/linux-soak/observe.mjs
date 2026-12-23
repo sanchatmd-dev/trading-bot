@@ -14,12 +14,22 @@ export const PRODUCT_UNIT=/^robot-quant-[a-f0-9]{64}\.service$/;
 
 const missing=error=>error?.code==='ENOENT';
 
+const found=async name=>{
+  try{await fs.lstat(name);return true;}catch(error){if(missing(error))return false;throw error;}
+};
+
 export async function storeState(root){
   const entries=[],ledger=[];
   for(const name of await fs.readdir(root)){
     let stat;
     try{stat=await fs.lstat(path.join(root,name));}catch(error){if(missing(error))continue;throw error;}
-    entries.push({name,type:stat.isFile()?'file':stat.isDirectory()?'dir':'other',size:stat.size});
+    const entry={name,type:stat.isFile()?'file':stat.isDirectory()?'dir':'other',size:stat.size};
+    if(entry.type==='dir'&&name.startsWith('atr14-v2-')){
+      entry.manifest=await found(path.join(root,name,'manifest.json'));
+      // The folder may have gone between the two looks.
+      if(!entry.manifest&&!await found(path.join(root,name)))continue;
+    }
+    entries.push(entry);
   }
   const folder=path.join(root,'.storage-reservations');
   let names=[];
@@ -83,7 +93,9 @@ export function pickTerminal(record){
     terminalStage:known(record.terminalStage,WORDS.stage),startAbort:known(record.startAbort,WORDS.startAbort),
     stop:null,childCode:known(record.childDiagnostic?.code,WORDS.childCode),
     exitStatus:record.childDiagnostic?.exitStatusKnown===true?count(record.childDiagnostic.exitStatus):undefined,
-    exitSignal:known(record.childDiagnostic?.exitSignal,WORDS.signal)};
+    exitSignal:known(record.childDiagnostic?.exitSignal,WORDS.signal),
+    // `elapsedMs` of the line spans the whole run of the worker for this job, the terminal included.
+    runMs:count(record.elapsedMs)};
   const stop=record.stop;
   if(stop&&typeof stop==='object')picked.stop={launcherClosed:flag(stop.launcherClosed),
     startRegistered:flag(stop.startRegistered),pendingStartsExcluded:flag(stop.pendingStartsExcluded),

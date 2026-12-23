@@ -6,8 +6,8 @@
 
 import {bounded,coded,killMain,killUnit,processAlive,resetFailed,sleep,startUnit,stopUnits,unitShow,until}
   from './host.mjs';
-import {isBad,isEarlyStop,isNoRun,leakItems,leakLabel,lookWord,margin,newDatasetItems,resultProblem,stopProblem}
-  from './classify.mjs';
+import {cancelProblem,isBad,isEarlyStop,isNoRun,leakItems,leakLabel,leftSince,lookWord,margin,newDatasetItems,
+  overAfterCancel,resultProblem,stopProblem} from './classify.mjs';
 import {claimRow,createSampler,jobState,logSize,parseTerminal,productUnits,readFrom,readyLines,storeState}
   from './observe.mjs';
 
@@ -62,7 +62,8 @@ const blankRecord=kind=>({kind,jobId:null,step:null,jobStatus:null,diagnostic:nu
   answer:null,offsetMs:null,launchAtSignal:null,spawned:false,miss:false,regMs:null,goneMs:null,marginMs:null,
   terminal:null,terminalCount:0,launches:[],operations:[],unit:null,unitResult:null,leakItems:[],label:'',
   early:false,noRun:false,late:false,broken:null,deviation:null,fatal:false,newRecords:0,datasetTotal:0,
-  readinessRecords:0,readinessFileSizes:[],recordFrom:null,unitsLater:null,delayMs:null,over:false});
+  readinessRecords:0,readinessFileSizes:[],recordFrom:null,unitsLater:null,delayMs:null,over:false,
+  crashNew:0,crashOld:0,rawNew:0,sideNew:0,sidePart:0,tmpAlone:0,tmpPair:0,runMs:null});
 
 const closedBooks=state=>state.launches.every(value=>value==='STOP_PROVEN')&&
   state.operations.every(value=>value==='SETTLED'||value==='CRASHED');
@@ -79,12 +80,14 @@ export async function lastLook(read,{startedAt,delayMs,clock=Date.now,pause=slee
 /**
  * One job and one stop. kind 'cancel' cancels through the product service; kind 'term' sends SIGTERM to the
  * main process of the worker (act 'none' sends nothing and waits for the terminal line instead).
- * With a number as delayMs the signal waits until that many ms after the run start.
+ * With a number as delayMs the act waits until that many ms after the run start. A job that has ended by itself
+ * by then is `over`: it gets no cancel (a SIGTERM is sent all the same).
  * A failure before the act is `broken`; a failure after it is `deviation`.
  */
 export async function actAndStop(ctx,kind,{act='signal',delayMs=null}={}){
   const record=blankRecord(kind),{waits}=ctx,{db,storeRoot}=ctx.world;
   let worker=null,sampler=null,baseline=null,probeRecords=[],signalAt=null,acted=false,looked=false,startTried=false;
+  let endMs=null;
   const mark=word=>{record.step=word;ctx.step(word);};
   const deviate=word=>{record.deviation??=word;};
   const refuse=(row,when)=>{
@@ -130,11 +133,15 @@ export async function actAndStop(ctx,kind,{act='signal',delayMs=null}={}){
       acted=true;
       record.launchAtSignal=atSignal.launch;
       if(kind==='cancel'){
-        mark('answer');
-        signalAt=Date.now();
-        const answer=await bounded(ctx.world.cancel(record.jobId),30000,'CANCEL_TIMEOUT');
-        record.answer=answer.status;
-        if(answer.status!=='STOPPING')deviate('answer');
+        // A job that is over gets no cancel: the cancel of an ended job answers something else.
+        if(!record.over){
+          mark('answer');
+          signalAt=Date.now();
+          const answer=await bounded(ctx.world.cancel(record.jobId),30000,'CANCEL_TIMEOUT');
+          record.answer=answer.status;
+          // With a delay the job may have ended just before the call, so the final row decides first.
+          if(delayMs===null&&answer.status!=='STOPPING')deviate('answer');
+        }
       }else if(act==='signal'){
         mark('signal');
         signalAt=Date.now();
@@ -149,8 +156,11 @@ export async function actAndStop(ctx,kind,{act='signal',delayMs=null}={}){
           const row=await claimRow(db,record.jobId);
           return ['RUNNING','STOPPING'].includes(row.status)?null:row;
         },75000,200);
+        if(ended&&!record.over)endMs=Date.now()-first.runStartedAt;
         const after=await jobState(db,record.jobId);
-        if(!ended||after.status!=='CANCELLED'||after.diagnostic||after.hasResult)deviate('end');
+        if(delayMs!==null&&overAfterCancel({answer:record.answer,after}))record.over=true;
+        const problem=cancelProblem({over:record.over,answer:record.answer,ended:!!ended,after});
+        if(problem)deviate(problem);
         mark('settle');
         await sleep(waits.settle);
         const later=await jobState(db,record.jobId);
@@ -210,6 +220,12 @@ export async function actAndStop(ctx,kind,{act='signal',delayMs=null}={}){
     record.datasetTotal=store.datasetRecords.length;
     record.readinessRecords=store.readinessRecords.length;
     record.readinessFileSizes=store.readinessFileSizes;
+    // What this job added to the store, against the look before it.
+    record.crashNew=Math.max(0,store.crashNew-baseline.crashNew);
+    record.crashOld=Math.max(0,store.crashOld-baseline.crashOld);
+    Object.assign(record,leftSince(baseline,store));
+    // The run time of the terminal line, else the time until the poll saw the final row.
+    record.runMs=found.record?.runMs??endMs;
     if(store.readinessRecords.length)
       record.recordFrom=store.readinessRecords.some(name=>!probeRecords.includes(name))?'job':'probe';
     record.released=state.released;
@@ -296,7 +312,8 @@ export async function fullCycle(ctx,{repeatLimit=0}={}){
   return cycle;
 }
 
-export async function shortCycle(ctx,options){
-  const j2=await actAndStop(ctx,'term',options);
+/** One job and one stop, by SIGTERM unless another kind is given. */
+export async function shortCycle(ctx,options,kind='term'){
+  const j2=await actAndStop(ctx,kind,options);
   return {type:'short',j1:null,j2,tries:1,restart:null,stores:{b:j2.broken?null:j2.leakItems}};
 }

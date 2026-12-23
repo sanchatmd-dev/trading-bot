@@ -4,10 +4,14 @@
 // empty value becomes `none`. The one exception is LS_FAULT, which holds an error text after every character
 // outside a small set has been replaced.
 
-import {percentile,SWEEP_OFFSETS,upperBoundZero} from './classify.mjs';
+import {delaysOf,percentile,SWEEP_OFFSETS,upperBoundZero} from './classify.mjs';
 
-/** One line per cell of set sweep: LS_C01 for the first offset and so on. */
+/** One line per cell of set sweep or csweep: LS_C01 for the first offset and so on. */
 const CELL_KEYS=SWEEP_OFFSETS.map((_,index)=>'LS_C'+String(index+1).padStart(2,'0'));
+
+const SWEEP_LINES=Object.freeze([['LS_ENV',200],['LS_SETUP',300],['LS_STAGE',80],['LS_COUNT',160],['LS_LEAK',240],
+  ['LS_RATE',160],['LS_CASES',240],['LS_PROOF',300],['LS_STOPMS',160],...CELL_KEYS.map(key=>[key,260]),
+  ['LS_FIRST',700],['LS_VERDICT',160],['LS_FAULT',900]]);
 
 export const SETS=Object.freeze({
   smoke:Object.freeze([['LS_ENV',200],['LS_SETUP',300],['LS_STAGE',80],['LS_J1',420],['LS_J2',420],
@@ -17,9 +21,10 @@ export const SETS=Object.freeze({
     ['LS_FIRST',700],['LS_VERDICT',160],['LS_FAULT',900]]),
   control:Object.freeze([['LS_ENV',200],['LS_SETUP',300],['LS_STAGE',80],['LS_CA',420],['LS_CB',420],
     ['LS_CONTROL',60],['LS_FAULT',900]]),
-  sweep:Object.freeze([['LS_ENV',200],['LS_SETUP',300],['LS_STAGE',80],['LS_COUNT',160],['LS_LEAK',240],
-    ['LS_RATE',160],['LS_CASES',240],['LS_PROOF',300],['LS_STOPMS',160],...CELL_KEYS.map(key=>[key,260]),
-    ['LS_FIRST',700],['LS_VERDICT',160],['LS_FAULT',900]]),
+  sweep:SWEEP_LINES,
+  // The lines of sweep and two more, directly after the case counters.
+  csweep:Object.freeze(SWEEP_LINES.flatMap(line=>
+    line[0]==='LS_CASES'?[line,['LS_CRASH',260],['LS_LEFT',260]]:[line])),
 });
 
 /** Set-up parts in the order in which the driver runs them. */
@@ -75,7 +80,7 @@ export const WORDS=Object.freeze({
     'STORE_OTHER_CRASHNAME','STORE_OTHER_TMP','STORE_OTHER_PENDING_OTHER','STORE_OTHER_ORPHAN_FOLDER',
     'STORE_OTHER_UNKNOWN','DATASET_EARLY'],
   verdict:['PASS','PASS_WITH_EARLY_STOP','PASS_LOW_MARGIN','SMALL_N','LEAK','BROKEN','DEVIATION','LATE','EARLY_STOP',
-    'CONTROL_OK','CONTROL_BLIND','NOT_DONE'],
+    'CONTROL_OK','CONTROL_BLIND','NOT_DONE','MEASURED'],
   stepWord:[...PARTS,...STEPS],
 });
 
@@ -255,23 +260,41 @@ const verdictTokens=verdict=>[
   `early_${num(verdict?.early??0)}`,`nospawn_${num(verdict?.nospawn??0)}`,
 ];
 
-const sweepTokens=sweep=>[
-  `sweep_${word(sweep?.verdict??'NOT_DONE',WORDS.verdict)}_n_${num(sweep?.n??0)}`,
-  `cells_${num(sweep?.cells??0)}of${SWEEP_OFFSETS.length}`,`over_${num(sweep?.over??0)}`,
-  `early_${num(sweep?.early??0)}`,`asday_${num(sweep?.asday??0)}of${num(sweep?.cycles??0)}`,
+const sweepTokens=(sweep,set)=>[
+  `${set}_${word(sweep?.verdict??'NOT_DONE',WORDS.verdict)}_n_${num(sweep?.n??0)}`,
+  `cells_${num(sweep?.cells??0)}of${delaysOf(set).length}`,`over_${num(sweep?.over??0)}`,
+  `early_${num(sweep?.early??0)}`,...(set==='csweep'?[`crash_${num(sweep?.crash??0)}`]:[]),
+  `asday_${num(sweep?.asday??0)}of${num(sweep?.cycles??0)}`,
 ];
 
+function crashTokens(crash){
+  const of=name=>num(crash?.[name]??0);
+  return [...['stops','new','old','adopted','ds0','ds1','ds2'].map(name=>`${name}_${of(name)}`),
+    `crash_with_ds_${of('withDs')}of${num((crash?.ds1??0)+(crash?.ds2??0))}`,`settled_${of('settled')}`,
+    `charged_${of('charged')}`,...spread('run_',crash?.runMs,[50])];
+}
+
+// The tokens of LS_LEFT and the counter behind each.
+const LEFT=[['n','n'],['today_ok','todayOk'],['clean','clean'],['rec','rec'],['crash','crash'],
+  ['tmp_alone','tmpAlone'],['tmp_pair','tmpPair'],['raw','raw'],['side','side'],['side_part','sidePart'],
+  ['raw_only','rawOnly'],['two_forms','twoForms'],['max_raw','maxRaw'],['max_side','maxSide'],
+  ['max_crash','maxCrash'],['max_tmp','maxTmp'],['other','other']];
+const leftTokens=left=>LEFT.map(([token,name])=>`${token}_${num(left?.[name]??0)}`);
+
 /** A cell that no record reached has n_0 and none for every other number. */
-function cellTokens(offset,cell){
+function cellTokens(offset,cell,set){
   const reached=!!cell?.seen;
   const of=name=>`${name==='spawned'?'spawn':name}_${num(reached?cell[name]:null)}`;
   return [`at_${offset}`,`n_${num(reached?cell.n:0)}`,
-    ...['spawned','over','early','leak','dsleft','rel'].map(of),
+    ...['spawned','over','early','leak','dsleft',...(set==='csweep'?['ok','com']:[]),'rel'].map(of),
     ...spread('off_',cell?.offsets,[50,'max']),...spread('stop_',cell?.stopMs,[50,'max'])];
 }
 
 const VALUES={
-  ...Object.fromEntries(CELL_KEYS.map((key,index)=>[key,state=>cellTokens(SWEEP_OFFSETS[index],state.cells?.[index])])),
+  ...Object.fromEntries(CELL_KEYS.map((key,index)=>[key,(state,set)=>
+    cellTokens(delaysOf(set)[index],state.cells?.[index],set)])),
+  LS_CRASH:state=>crashTokens(state.crash),
+  LS_LEFT:state=>leftTokens(state.left),
   LS_ENV:state=>envTokens(state.env??{}),
   LS_SETUP:state=>setupTokens(state.setup),
   LS_STAGE:state=>[`stage_${word(state.stage?.word,WORDS.stepWord)}`,`cycle_${num(state.stage?.cycle??0)}`],
@@ -290,7 +313,7 @@ const VALUES={
   LS_REG:state=>regTokens(state.reg),
   LS_STOPMS:state=>stopMsTokens(state.stopMs),
   LS_FIRST:state=>firstTokens(state.first),
-  LS_VERDICT:(state,set)=>set==='sweep'?sweepTokens(state.sweep):verdictTokens(state.verdict),
+  LS_VERDICT:(state,set)=>set==='sweep'||set==='csweep'?sweepTokens(state.sweep,set):verdictTokens(state.verdict),
   LS_CA:state=>recordTokens(state.ca),
   LS_CB:state=>recordTokens(state.cb),
   LS_CONTROL:state=>[word(state.control?.verdict??'NOT_DONE',WORDS.verdict),

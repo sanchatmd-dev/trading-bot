@@ -3,15 +3,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {asDay,caseLabel,controlVerdict,isBad,isEarlyStop,isNoRun,kindVerdict,leakItems,leakLabel,lookWord,margin,
-  passed,percentile,resultProblem,smokeVerdict,stopProblem,storeSummary,SWEEP_OFFSETS,sweepCell,sweepVerdict,
-  upperBoundZero} from '../tools/linux-soak/classify.mjs';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {asDay,cancelProblem,caseLabel,controlVerdict,CSWEEP_OFFSETS,csweepVerdict,delaysOf,findingOnly,isBad,
+  isEarlyStop,isNoRun,kindVerdict,leakItems,leakLabel,leftForms,leftSince,lookWord,margin,overAfterCancel,passed,
+  percentile,removable,resultProblem,smokeVerdict,stopProblem,storeSummary,SWEEP_OFFSETS,sweepCell,sweepVerdict,
+  upperBoundZero}
+  from '../tools/linux-soak/classify.mjs';
 import {lastLook} from '../tools/linux-soak/cycle.mjs';
 import {assertRunner,deviceNumber,diskOf,environmentText,parseShow,unitText} from '../tools/linux-soak/host.mjs';
 import {caseGroup,cleanFault,linePattern,PARTS,recordTokens,render,SETS,tellingLines,WORDS}
   from '../tools/linux-soak/lines.mjs';
-import {createSampler,parsePids,parseTerminal,parseUnitList,readyLines} from '../tools/linux-soak/observe.mjs';
-import {blankState,conclude,parseArgs,tally} from '../tools/linux-soak/soak.mjs';
+import {createSampler,parsePids,parseTerminal,parseUnitList,readyLines,storeState}
+  from '../tools/linux-soak/observe.mjs';
+import {blankState,conclude,countsToStop,isFinding,needsNewWorld,parseArgs,reportable,startedAsCommand,tally}
+  from '../tools/linux-soak/soak.mjs';
+import {cleanStore,rememberStore} from '../tools/linux-soak/world.mjs';
 
 const read=name=>readFileSync(new URL('../'+name,import.meta.url),'utf8').replace(/\r\n/g,'\n');
 const FILES=['.github/workflows/linux-soak.yml','tools/linux-soak/lines.mjs','tools/linux-soak/classify.mjs',
@@ -349,7 +358,10 @@ function hostileState(HOSTILE){
     proof:{proofs:numbers,stages:numbers},offsets:{term:[HOSTILE],cancel:[HOSTILE]},
     cells:SWEEP_OFFSETS.map(()=>({seen:HOSTILE,n:HOSTILE,spawned:HOSTILE,over:HOSTILE,early:HOSTILE,leak:HOSTILE,
       dsleft:HOSTILE,rel:HOSTILE,offsets:[HOSTILE],stopMs:[HOSTILE]})),
-    sweep:{verdict:HOSTILE,n:HOSTILE,cells:HOSTILE,over:HOSTILE,early:HOSTILE,asday:HOSTILE,cycles:HOSTILE},
+    sweep:{verdict:HOSTILE,n:HOSTILE,cells:HOSTILE,over:HOSTILE,early:HOSTILE,crash:HOSTILE,asday:HOSTILE,
+      cycles:HOSTILE},
+    crash:{stops:HOSTILE,new:HOSTILE,old:HOSTILE,records:HOSTILE,adopted:HOSTILE,ds0:HOSTILE,ds1:HOSTILE,ds2:HOSTILE,
+      withDs:HOSTILE,settled:HOSTILE,charged:HOSTILE,runMs:[HOSTILE]},
     reg:{bench:[HOSTILE],show:[HOSTILE],cycles:[HOSTILE],margins:[HOSTILE]},stopMs:[HOSTILE],
     first:{cycle:HOSTILE,record},
     verdict:{term:{verdict:HOSTILE,n:HOSTILE},cancel:{verdict:HOSTILE,n:HOSTILE},asday:HOSTILE,cycles:HOSTILE,
@@ -650,8 +662,356 @@ test('linux soak: counting and verdict of the sweep set',()=>{
   assert.equal(red(run=>{run.cells[9].live=9;}),'SMALL_N');
 });
 
+// One cancel of set csweep, as tally sees it.
+const cancelAt=(delayMs,extra)=>({type:'short',j1:null,j2:stopRecord({kind:'cancel',delayMs,launchAtSignal:'RELEASED',
+  over:false,crashNew:0,crashOld:0,runMs:600,...extra}),restart:null});
+const crashed=extra=>({leakItems:['store_CRASHNAME'],label:'STORE_OTHER_CRASHNAME',crashOld:1,...extra});
+
+test('linux soak: the moments and the cells of both sets with cells',()=>{
+  assert.deepEqual(CSWEEP_OFFSETS,
+    [100,150,170,190,210,230,250,270,290,310,330,360,400,500,1000,3000]);
+  assert.ok(Object.isFrozen(CSWEEP_OFFSETS));
+  assert.equal(delaysOf('sweep'),SWEEP_OFFSETS);
+  assert.equal(delaysOf('csweep'),CSWEEP_OFFSETS);
+  assert.deepEqual([0,7,8,15,16].map(index=>sweepCell(index,1,CSWEEP_OFFSETS)),[0,7,8,15,0]);
+  assert.deepEqual([0,8].map(index=>sweepCell(index,2,CSWEEP_OFFSETS)),[8,0]);
+  assert.deepEqual([0,8].map(index=>sweepCell(index,3,CSWEEP_OFFSETS)),[0,8]);
+  // The list of the set counts, not the list of set sweep.
+  assert.equal(sweepCell(3,1,[1,2,3]),0);
+});
+
+test('linux soak: the lines of set csweep',()=>{
+  const sweep=SETS.sweep.map(([key])=>key),keys=SETS.csweep.map(([key])=>key);
+  assert.equal(keys.length,30);
+  assert.equal(keys[keys.indexOf('LS_CASES')+1],'LS_CRASH');
+  assert.equal(keys[keys.indexOf('LS_CRASH')+1],'LS_LEFT');
+  assert.deepEqual(keys.filter(key=>key!=='LS_CRASH'&&key!=='LS_LEFT'),sweep);
+  assert.equal(SETS.csweep.find(([key])=>key==='LS_CRASH')[1],260);
+  assert.equal(SETS.csweep.find(([key])=>key==='LS_LEFT')[1],260);
+  assert.equal(lineOf('csweep',blankState('csweep'),'LS_CRASH'),'LS_CRASH=stops_0,new_0,old_0,adopted_0,ds0_0,'+
+    'ds1_0,ds2_0,crash_with_ds_0of0,settled_0,charged_0,run_p50_none');
+  const state=blankState('csweep');
+  state.crash={stops:310,new:4,old:6,records:10,adopted:31,ds0:250,ds1:38,ds2:22,withDs:10,settled:200,charged:110,
+    runMs:[500,612,900]};
+  assert.equal(lineOf('csweep',state,'LS_CRASH'),'LS_CRASH=stops_310,new_4,old_6,adopted_31,ds0_250,ds1_38,ds2_22,'+
+    'crash_with_ds_10of60,settled_200,charged_110,run_p50_612');
+  assert.match(lineOf('csweep',state,'LS_C01'),/^LS_C01=at_100,n_0,/);
+  assert.match(lineOf('csweep',state,'LS_C16'),/^LS_C16=at_3000,n_0,/);
+});
+
+test('linux soak: the text of LS_LEFT and of the two cell tokens of set csweep',()=>{
+  assert.equal(lineOf('csweep',blankState('csweep'),'LS_LEFT'),'LS_LEFT=n_0,today_ok_0,clean_0,rec_0,crash_0,'+
+    'tmp_alone_0,tmp_pair_0,raw_0,side_0,side_part_0,raw_only_0,two_forms_0,max_raw_0,max_side_0,max_crash_0,'+
+    'max_tmp_0,other_0');
+  const state=blankState('csweep');
+  state.left={n:1,todayOk:2,clean:3,rec:4,crash:5,tmpAlone:6,tmpPair:7,raw:8,side:9,sidePart:10,rawOnly:11,
+    twoForms:12,maxRaw:13,maxSide:14,maxCrash:15,maxTmp:16,other:17};
+  assert.equal(lineOf('csweep',state,'LS_LEFT'),'LS_LEFT=n_1,today_ok_2,clean_3,rec_4,crash_5,tmp_alone_6,'+
+    'tmp_pair_7,raw_8,side_9,side_part_10,raw_only_11,two_forms_12,max_raw_13,max_side_14,max_crash_15,'+
+    'max_tmp_16,other_17');
+  // The longest values of a run still fit into the two limits.
+  const big=Object.fromEntries(Object.keys(state.left).map(name=>[name,9999]));
+  assert.match(lineOf('csweep',{...state,left:big},'LS_LEFT'),/,other_9999$/);
+  const cell={seen:9999,n:9999,spawned:9999,over:9999,early:9999,leak:9999,dsleft:9999,ok:9999,com:9999,rel:9999,
+    offsets:[99999],stopMs:[99999]};
+  assert.match(lineOf('csweep',{...state,cells:Array(16).fill(cell)},'LS_C16'),
+    /,dsleft_9999,ok_9999,com_9999,rel_9999,.*,stop_max_99999$/);
+  assert.doesNotMatch(lineOf('sweep',{...blankState('sweep'),cells:Array(16).fill(cell)},'LS_C16'),/,ok_|,com_/);
+});
+
+test('linux soak: only a start with its own file runs the tool',()=>{
+  assert.equal(startedAsCommand(fileURLToPath(new URL('../tools/linux-soak/soak.mjs',import.meta.url))),true);
+  // Without an isolated process the test runner leaves its pattern here, and on Windows it is no file.
+  assert.equal(startedAsCommand(path.join(os.tmpdir(),'*.test.js')),false);
+  assert.equal(startedAsCommand(fileURLToPath(import.meta.url)),false);
+  assert.equal(startedAsCommand(''),false);
+});
+
+test('linux soak: every form that a stop of set csweep left is counted',()=>{
+  const state=blankState('csweep');
+  const stops=[
+    {},
+    {newRecords:2},
+    {newRecords:3},
+    {rawNew:1,sideNew:1,sidePart:1},
+    {rawNew:2,newRecords:1},
+    {sideNew:3},
+    {tmpAlone:2,leakItems:['store_TMP']},
+    {tmpPair:1,newRecords:1,leakItems:['store_TMP']},
+    {crashNew:1,crashOld:1,leakItems:['store_CRASHNAME']},
+    {leakItems:['lock']},
+  ];
+  for(const stopped of stops)tally(state,cancelAt(150,stopped));
+  // Neither a job that was over nor one before the start of its unit is a stop.
+  tally(state,cancelAt(150,{over:true,rawNew:5}));
+  tally(state,cancelAt(150,{spawned:false,rawNew:5}));
+  assert.equal(lineOf('csweep',state,'LS_LEFT'),'LS_LEFT=n_10,today_ok_2,clean_1,rec_4,crash_1,tmp_alone_1,'+
+    'tmp_pair_1,raw_2,side_2,side_part_1,raw_only_1,two_forms_2,max_raw_2,max_side_3,max_crash_2,max_tmp_2,other_1');
+  assert.match(lineOf('csweep',state,'LS_C02'),/^LS_C02=at_150,n_12,.*,dsleft_4,ok_2,com_3,rel_12,/);
+  assert.equal(leftForms({leakItems:['dsearly']}).other,true);
+  assert.equal(leftForms({leakItems:['store_CRASHNAME','store_TMP']}).other,false);
+});
+
+test('linux soak: what a cancel of set csweep counts',()=>{
+  const state=blankState('csweep');
+  const proven=(proof,lockBreak)=>({proof,stop:{stopMs:90,lockBreak}});
+  tally(state,cancelAt(190,{terminal:proven('MEASURED_FINAL_SETTLED','NOT_NEEDED'),runMs:400}));
+  tally(state,cancelAt(190,{terminal:proven('UNKNOWN_FINAL_CHARGED','ADOPTED'),newRecords:1,runMs:500,
+    ...crashed()}));
+  tally(state,cancelAt(190,{terminal:proven('UNKNOWN_FINAL_CHARGED','ADOPTED'),newRecords:3,runMs:700,
+    ...crashed({crashOld:0,crashNew:2})}));
+  // Over before the cancel: no cancel was sent, so there is no offset. Over at the call: the offset is there.
+  tally(state,cancelAt(190,{over:true,offsetMs:null,jobStatus:'SUCCEEDED',runMs:9999,
+    terminal:proven('MEASURED_FINAL_SETTLED','ADOPTED')}));
+  tally(state,cancelAt(190,{over:true,offsetMs:220,answer:'SUCCEEDED',jobStatus:'SUCCEEDED',newRecords:2,
+    ...crashed()}));
+  // A cancel before the start of the unit is no stop of a calculation.
+  tally(state,cancelAt(190,{spawned:false,terminal:null,runMs:null}));
+  assert.equal(lineOf('csweep',state,'LS_CRASH'),'LS_CRASH=stops_3,new_2,old_2,adopted_2,ds0_1,ds1_1,ds2_1,'+
+    'crash_with_ds_2of2,settled_1,charged_2,run_p50_500');
+  assert.equal(state.crash.records,3);
+  const cell=state.cells[3];
+  assert.deepEqual([cell.n,cell.spawned,cell.over,cell.live,cell.early,cell.leak],[6,5,2,3,0,3]);
+  assert.equal(cell.offsets.length,5);
+  assert.deepEqual(state.offsets.cancel,[40,40,40,220,40]);
+  assert.deepEqual([state.counts.cancel,state.counts.dev,state.rate.cancel.n,state.rate.cancel.leaks],[6,0,5,0]);
+  assert.match(lineOf('csweep',state,'LS_LEAK'),/,store_3,/);
+  assert.match(lineOf('csweep',state,'LS_CASES'),/,STORE_OTHER_3,/);
+  assert.equal(conclude('csweep',state,{done:true}),false);
+  assert.equal(lineOf('csweep',state,'LS_VERDICT'),
+    'LS_VERDICT=csweep_SMALL_N_n_5,cells_0of16,over_2,early_0,crash_3,asday_2of6');
+});
+
+test('linux soak: a crash name alone does not stop set csweep and other leaks do',()=>{
+  const only={leakItems:['store_CRASHNAME'],deviation:null,broken:null};
+  const mixed={...only,leakItems:['lock','store_CRASHNAME']};
+  for(const items of [only.leakItems,['store_TMP'],['store_CRASHNAME','store_TMP']])
+    assert.equal(findingOnly(items),true,items.join());
+  for(const items of [[],mixed.leakItems,...['readrec','readfile','lock','unit','openlaunch','openop','openjob',
+    'dsearly','store_UNKNOWN','store_ORPHAN_FOLDER','store_PENDING_OTHER'].map(item=>[item]),
+    ['store_CRASHNAME','dsearly']])assert.equal(findingOnly(items),false,items.join());
+  // A finding asks for no new world; a real leak, a deviation or a broken cycle does.
+  assert.equal(needsNewWorld('csweep',[only]),false);
+  assert.equal(needsNewWorld('sweep',[only]),true);
+  for(const record of [mixed,{...only,deviation:'end'},{...only,broken:'collect'}])
+    assert.equal(needsNewWorld('csweep',[record]),true,JSON.stringify(record));
+  assert.deepEqual([isFinding('csweep',only),isFinding('csweep',mixed),isFinding('sweep',only)],[true,false,false]);
+  assert.deepEqual([countsToStop('csweep',only),countsToStop('csweep',mixed),countsToStop('sweep',only),
+    countsToStop('plain',only),countsToStop('csweep',{leakItems:[]})],[false,true,true,true,false]);
+  assert.equal(reportable('csweep',only),false);
+  assert.equal(reportable('csweep',{...only,deviation:'proof'}),true);
+  assert.equal(reportable('csweep',{...only,broken:'collect'}),true);
+  assert.equal(reportable('csweep',mixed),true);
+  assert.equal(reportable('sweep',only),true);
+  assert.equal(reportable('csweep',{leakItems:[],deviation:null,broken:null}),false);
+
+  // A later leak of another kind takes the place of a finding in LS_FIRST; the first real one stays.
+  const state=blankState('csweep');
+  state.stage.cycle=1;tally(state,cancelAt(100,crashed()));
+  assert.match(lineOf('csweep',state,'LS_FIRST'),/^LS_FIRST=cycle_1,kind_cancel,case_STORE_OTHER_CRASHNAME,/);
+  state.stage.cycle=2;tally(state,cancelAt(100,{leakItems:['lock','store_CRASHNAME'],label:'LOCK'}));
+  state.stage.cycle=3;tally(state,cancelAt(100,crashed()));
+  state.stage.cycle=4;tally(state,cancelAt(100,{leakItems:['readrec'],label:'F1'}));
+  assert.match(lineOf('csweep',state,'LS_FIRST'),/^LS_FIRST=cycle_2,kind_cancel,case_LOCK,/);
+  assert.equal(state.rate.cancel.leaks,2);
+  assert.equal(conclude('csweep',state,{done:true}),false);
+  assert.equal(state.sweep.verdict,'LEAK');
+  // The same record in set sweep is a leak.
+  const term=blankState('sweep');
+  tally(term,cycleAt(100,crashed()));
+  assert.equal(term.rate.term.leaks,1);
+});
+
+test('linux soak: every word of the csweep verdict has its row',()=>{
+  const cells=(change={})=>CSWEEP_OFFSETS.map((_,index)=>({n:10,live:index<10?10:0,...change[index]}));
+  const base={leaks:0,deviations:0,broken:0,cells:cells()};
+  const rows=[['MEASURED',{}],['LEAK',{leaks:1,deviations:1}],['DEVIATION',{deviations:1,broken:1}],
+    ['BROKEN',{broken:1,done:false}],['NOT_DONE',{done:false}],['SMALL_N',{cells:cells({15:{n:9}})}],
+    ['SMALL_N',{cells:cells({9:{live:9}})}]];
+  for(const [wanted,change] of rows){
+    assert.equal(csweepVerdict({...base,...change}),wanted,JSON.stringify(change));
+    assert.ok(WORDS.verdict.includes(wanted));
+  }
+
+  // Ten cancels at every moment; the last six moments lie after the end of the job. Crash names do not keep it red.
+  const run=()=>{
+    const state=blankState('csweep');
+    CSWEEP_OFFSETS.forEach((delayMs,index)=>{
+      for(let count=0;count<10;count++)tally(state,cancelAt(delayMs,index>=10?{over:true,offsetMs:null,
+        jobStatus:'SUCCEEDED'}:count===0?crashed():{}));
+    });
+    return state;
+  };
+  const state=run();
+  assert.equal(conclude('csweep',state,{done:true}),true);
+  assert.equal(lineOf('csweep',state,'LS_VERDICT'),
+    'LS_VERDICT=csweep_MEASURED_n_160,cells_10of16,over_60,early_0,crash_10,asday_90of160');
+  const failed=run();
+  assert.equal(conclude('csweep',failed,{done:false,failedPart:'storage'}),false);
+  assert.equal(failed.sweep.verdict,'BROKEN');
+  const wrong=run();
+  tally(wrong,cancelAt(100,{deviation:'end'}));
+  assert.equal(conclude('csweep',wrong,{done:true}),false);
+  assert.equal(wrong.sweep.verdict,'DEVIATION');
+});
+
+test('linux soak: a job that was over is not judged by its cancel',()=>{
+  const after={status:'CANCELLED',diagnostic:null,hasResult:false,attempts:1};
+  const good={over:false,answer:'STOPPING',ended:true,after};
+  assert.equal(cancelProblem(good),null);
+  assert.equal(cancelProblem({...good,answer:'SUCCEEDED'}),'answer');
+  assert.equal(cancelProblem({...good,answer:'CANCELLED'}),'answer');
+  assert.equal(cancelProblem({...good,ended:false}),'end');
+  for(const change of [{status:'SUCCEEDED'},{diagnostic:'RESEARCH_INTERRUPTED'},{hasResult:true}])
+    assert.equal(cancelProblem({...good,after:{...after,...change}}),'end',JSON.stringify(change));
+  assert.equal(cancelProblem({over:true,answer:null,ended:true,after:{...after,status:'SUCCEEDED'}}),null);
+  assert.equal(cancelProblem({over:true,answer:'SUCCEEDED',ended:true,after}),null);
+
+  // As cycle.mjs joins the two rules: the answer, then the final row.
+  const judge=(answer,status,extra={})=>{
+    const row={...after,status,...extra},over=overAfterCancel({answer,after:row});
+    return [over,cancelProblem({over,answer,ended:true,after:row})];
+  };
+  assert.deepEqual(judge('STOPPING','SUCCEEDED'),[false,'end']);
+  assert.deepEqual(judge('STOPPING','CANCELLED'),[false,null]);
+  assert.deepEqual(judge('SUCCEEDED','SUCCEEDED'),[true,null]);
+  assert.deepEqual(judge('CANCELLED','CANCELLED'),[true,null]);
+  assert.deepEqual(judge('CANCELLED','SUCCEEDED'),[false,'answer']);
+  assert.deepEqual(judge('SUCCEEDED','SUCCEEDED',{attempts:2}),[false,'answer']);
+  assert.deepEqual(judge('CANCELLED','CANCELLED',{diagnostic:'DEADLINE_EXCEEDED'}),[false,'answer']);
+  assert.equal(overAfterCancel({answer:null,after:{...after,status:null}}),false);
+});
+
+test('linux soak: what a job added to the store, from a real folder',async t=>{
+  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'linux-soak-')));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const ledger=path.join(root,'.storage-reservations'),set=letter=>letter.repeat(64);
+  const folder=async(name,file)=>{
+    await fs.mkdir(path.join(root,name));
+    if(file)await fs.writeFile(path.join(root,name,file),'{}');
+  };
+  await fs.mkdir(ledger);
+  await folder(set('a'),'manifest.json');
+  const before=await storeState(root);
+  await folder(set('b'),'manifest.json');
+  await folder('atr14-v2-'+set('c'),'manifest.json');
+  await folder('atr14-v2-'+set('d'),'chunk-00000.jsonl');
+  const other=UUID.slice(0,-1)+'0';
+  for(const name of [UUID+'.json.tmp',other+'.json',other+'.json.tmp'])
+    await fs.writeFile(path.join(ledger,name),JSON.stringify({pendingName:'.pending-'+UUID}));
+  const after=await storeState(root);
+  assert.deepEqual(after.sidePart,['atr14-v2-'+set('d')]);
+  assert.deepEqual([after.tmpAlone,after.tmpPair],[[UUID+'.json.tmp'],[other+'.json.tmp']]);
+  assert.deepEqual(leftSince(before,after),{rawNew:1,sideNew:2,sidePart:1,tmpAlone:1,tmpPair:1});
+  assert.deepEqual(leftSince(after,after),{rawNew:0,sideNew:0,sidePart:0,tmpAlone:0,tmpPair:0});
+});
+
+test('linux soak: which new entries of the store may go',()=>{
+  const hex='a'.repeat(64);
+  for(const name of ['.pending-'+UUID,'.storage-lock.new-'+UUID,'.storage-lock.old-'+UUID,hex,'atr14-v2-'+hex])
+    assert.equal(removable(name,'dir'),true,name);
+  for(const name of ['.pending-'+UUID,'.pending-atr14-'+UUID+'.json'])assert.equal(removable(name,'file'),true,name);
+  for(const name of [UUID+'.json',UUID+'.json.tmp'])assert.equal(removable(name,'file',true),true,name);
+  for(const name of ['.storage-lock','.database-owner.json','.storage-reservations','stray.txt','..','.',
+    'atr14-'+hex+'.json','.pending-other',hex+'x'])
+    for(const type of ['dir','file'])assert.equal(removable(name,type),false,name);
+  for(const name of [hex,'note.json',UUID+'.txt'])assert.equal(removable(name,'file',true),false,name);
+  assert.equal(removable(UUID+'.json','dir',true),false);
+  assert.equal(removable(hex,'other'),false);
+  assert.equal(removable('.pending-'+UUID,'other'),false);
+});
+
+test('linux soak: the clean store removes new known entries only, inside its own root',async t=>{
+  const base=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'linux-soak-')));
+  t.after(()=>fs.rm(base,{recursive:true,force:true}));
+  const root=path.join(base,'store'),outside=path.join(base,'outside');
+  const ledger=path.join(root,'.storage-reservations'),set=letter=>letter.repeat(64);
+  const file=(...parts)=>fs.writeFile(path.join(...parts),'x');
+  const names=async folder=>(await fs.readdir(folder)).sort();
+  // A junction needs no right on Windows; on Linux the word is not used.
+  const link=(target,name)=>fs.symlink(target,name,'junction');
+  await fs.mkdir(ledger,{recursive:true});
+  await fs.mkdir(outside);
+  await file(outside,'keep.txt');
+  await fs.mkdir(path.join(root,set('a')));
+  await file(root,set('a'),'manifest.json');
+  await file(root,'.database-owner.json');
+  const oldRecord=UUID.replace(/^./,'0')+'.json';
+  await file(ledger,oldRecord);
+  const kept=await rememberStore(root);
+  const first=await names(root);
+
+  for(const name of ['.pending-'+UUID,'.storage-lock.new-'+UUID,'.storage-lock.old-'+UUID,set('b'),
+    'atr14-v2-'+set('c')]){
+    await fs.mkdir(path.join(root,name));
+    await file(root,name,'chunk-00000.jsonl');
+  }
+  // A link inside a folder that goes: the folder goes, its target stays.
+  await link(outside,path.join(root,set('b'),'link'));
+  await file(root,'.pending-atr14-'+UUID+'.json');
+  await file(ledger,UUID+'.json');
+  await file(ledger,UUID+'.json.tmp');
+  assert.deepEqual(await cleanStore(kept),[]);
+  assert.deepEqual(await names(root),first);
+  assert.deepEqual(await names(ledger),[oldRecord]);
+  assert.deepEqual(await names(path.join(root,set('a'))),['manifest.json']);
+  assert.deepEqual(await names(outside),['keep.txt']);
+
+  // The lock and a name of another form stay, and so does a link that carries a known name.
+  await fs.mkdir(path.join(root,'.storage-lock'));
+  await file(root,'stray.txt');
+  await file(ledger,'note.json');
+  await link(outside,path.join(root,set('d')));
+  const left=(await cleanStore(kept)).sort();
+  assert.deepEqual(left,['.storage-lock',set('d'),'note.json','stray.txt'].sort());
+  assert.deepEqual(await names(root),[...first,'.storage-lock',set('d'),'stray.txt'].sort());
+  assert.deepEqual(await names(outside),['keep.txt']);
+
+  // A reservation folder or a root that became a link is refused, and nothing behind it goes.
+  const other=path.join(base,'other');
+  await fs.mkdir(path.join(other,set('e')),{recursive:true});
+  await file(other,UUID+'.json');
+  await fs.rm(ledger,{recursive:true});
+  await link(other,ledger);
+  await assert.rejects(cleanStore(kept),{code:'STORE_LINKED'});
+  await fs.unlink(ledger);
+  await fs.rm(root,{recursive:true});
+  await link(other,root);
+  await assert.rejects(cleanStore(kept),{code:'STORE_LINKED'});
+  await assert.rejects(rememberStore(root),{code:'STORE_LINKED'});
+  await fs.unlink(root);
+  assert.deepEqual(await names(other),[UUID+'.json',set('e')].sort());
+});
+
+test('linux soak: crash names are counted by their kind and the run time is read from the line',()=>{
+  const store=summary(['new','new','old'].map((kind,index)=>
+    ({name:`.storage-lock.${kind}-${UUID.slice(0,-1)}${index}`,type:'dir'})));
+  assert.deepEqual([store.crashNew,store.crashOld,store.classes],[2,1,['CRASHNAME']]);
+  assert.deepEqual([summary().crashNew,summary().crashOld],[0,0]);
+  const line=JSON.stringify({jobId:UUID,proof:'MEASURED_FINAL_SETTLED',elapsedMs:612,stop:{lockBreak:'ADOPTED'}});
+  const {record}=parseTerminal(line,UUID);
+  assert.deepEqual([record.runMs,record.stop.lockBreak],[612,'ADOPTED']);
+  const bad=JSON.stringify({jobId:UUID,proof:'MEASURED_FINAL_SETTLED',elapsedMs:'612'});
+  assert.equal(parseTerminal(bad,UUID).record.runMs,undefined);
+});
+
+test('linux soak: the jobs of the workflow and the warning of set csweep',()=>{
+  const text=read('.github/workflows/linux-soak.yml');
+  assert.deepEqual([...text.matchAll(/- \{set: (\w+), shard: (\d+), /g)].map(row=>row[1]+' '+row[2]),
+    ['smoke 1','control 1','plain 1','sweep 1','csweep 1','csweep 2','csweep 3']);
+  assert.equal(text.match(/\{set: csweep, shard: \d, minutes: 40, runlimit: 52, limit: 70\}/g).length,3);
+  const warnings=text.split('\n').filter(line=>line.includes('lock folders left behind, see LS_CRASH'));
+  assert.equal(warnings.length,1);
+  assert.ok(warnings[0].trim().startsWith('if [ "$k" = LS_VERDICT ] && [[ "$line" =~ ,crash_[1-9] ]]; then '+
+    'echo "::warning title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD}::'));
+  const step=text.split('\n      - ').find(part=>part.includes('::lock folders left behind'));
+  assert.ok(step.includes("matrix.set == 'csweep'")&&step.includes("PUBLISH_TO: '30'"));
+});
+
 test('linux soak: the shard argument',()=>{
   const args=(set,...extra)=>parseArgs([set,'--release','r','--dir','d','--sysctl-before','s',...extra]);
+  assert.equal(args('csweep').shard,1);
+  assert.equal(args('csweep','--shard','3').shard,3);
   assert.equal(args('sweep').shard,1);
   assert.equal(args('sweep','--shard','2').shard,2);
   assert.equal(args('sweep','--shard','99').shard,99);

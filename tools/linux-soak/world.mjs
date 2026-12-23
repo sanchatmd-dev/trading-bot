@@ -9,6 +9,7 @@ import {realpathSync} from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {removable} from './classify.mjs';
 import {coded,sleep,writePrivate} from './host.mjs';
 
 const MINUTE=60000;
@@ -89,6 +90,45 @@ async function retry(action){
       await sleep(200);
     }
   }
+}
+
+const LEDGER='.storage-reservations';
+
+/** The names of a folder that is no link; a folder that is not there has none. */
+async function ownNames(folder){
+  let stat;
+  try{stat=await fs.lstat(folder);}catch(error){if(error.code==='ENOENT')return [];throw error;}
+  if(!stat.isDirectory())throw coded('STORE_LINKED','A folder of the store is a link or a file');
+  return fs.readdir(folder);
+}
+
+/** The names of the storage root and of its reservation folder as they are now. The root is resolved once. */
+export async function rememberStore(storeRoot){
+  await ownNames(storeRoot);
+  const root=await fs.realpath(storeRoot);
+  return {root,names:new Set(await ownNames(root)),records:new Set(await ownNames(path.join(root,LEDGER)))};
+}
+
+/**
+ * Removes what was added since rememberStore(), as far as removable() knows the form. It works only directly in the
+ * storage root and in its reservation folder and follows no link. Returns the new names that it left alone.
+ */
+export async function cleanStore({root,names,records}){
+  const left=[];
+  await ownNames(root);
+  if(await fs.realpath(root)!==root)throw coded('STORE_LINKED','The storage root moved');
+  for(const [folder,kept,ledger] of [[root,names,false],[path.join(root,LEDGER),records,true]]){
+    for(const name of await ownNames(folder)){
+      if(kept.has(name)||(!ledger&&name===LEDGER))continue;
+      const entry=path.join(folder,name);
+      let stat;
+      try{stat=await fs.lstat(entry);}catch(error){if(error.code==='ENOENT')continue;throw error;}
+      const type=stat.isDirectory()?'dir':stat.isFile()?'file':'other';
+      if(removable(name,type,ledger))await fs.rm(entry,{recursive:true,force:true});
+      else left.push(name);
+    }
+  }
+  return left;
 }
 
 /**
