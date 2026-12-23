@@ -69,7 +69,7 @@ This storage state is the new reference for later lanes. A later lane with old f
 2. The owner decides about the GO message.
 3. PREP runs PLAN twice, with the planned settings in the process environment only, and gives the contract hash and the storage list. A sealed fill step writes them into RUN. Root checks them and shows the hash in chat.
 4. RUN, part 1: all values equal to PREP; PLAN with the same hash; then the start test, built from the contract of this PLAN. A stop here needs no ARCHIVE. If a start-test process is not proven stopped, the message ends.
-5. RUN, part 2: settings; read them back (right release, stop mode mixed, 90 s stop limit, no automatic restart, research flags 1,1,1,0,0, Python path); worker start, ready line, at least 20 s idle with good health.
+5. RUN, part 2: settings; read them back (right release, stop mode mixed, 90 s stop limit, no automatic restart, research flags 1,1,1,0,0 in the order `QUANT_RESEARCH_ENABLED`, `QUANT_RESEARCH_FOUNDATION_ENABLED`, `QUANT_PROFILE_V2_ENABLED`, `QUANT_PROFILE_V2_ENROLLMENT_ENABLED`, `QUANT_PREFLIGHT_ENABLED`; Python path); worker start, ready line, at least 20 s idle with good health.
 6. RUN, part 3: PLAN again, then SUBMIT. SUBMIT compares the hash in its own transaction.
 7. RUN, part 4: wait, stop with proof, last reads.
 8. ARCHIVE. If RUN had an effect, ARCHIVE follows in every case.
@@ -89,13 +89,13 @@ It uses the first 1,000 bars. They are warm-up bars, so no result comes out. No 
 
 | Part | Time |
 | --- | --- |
-| PREP | 15 min |
+| PREP | at most 18 min |
 | Fill and check | 30 min |
 | RUN | 10 to 40 min |
 | ARCHIVE | 15 min |
 | Owner needs | 2 to 2.5 h, and stays reachable for 80 min from the start of RUN |
 | Processes, search only | 105: 168 s at 1.6 s each, 368 s at 3.5 s each |
-| Processes, all steps | 216: 346 s at 1.6 s each, 756 s at 3.5 s each |
+| Processes, all steps (largest) | 216: 346 s at 1.6 s each, 756 s at 3.5 s each |
 | Limits of the tool | step 2,100 s, server program 2,300 s, wait after a lost receipt 2,445 s |
 
 The GO message must stay valid until the latest start of RUN plus 2,445 s plus the limit of ARCHIVE. If it has ended before ARCHIVE, ARCHIVE needs its own GO.

@@ -325,13 +325,13 @@ async function submitSmallRun(input,deps,state){
    succeeded(state,kept.existing?'EXISTING':'SUBMITTED');
   }catch(error){
    if(state.phase!=='COMMITTING'||retryable(error))throw error;
-   await confirmSubmit(input,deps,state);
+   await confirmSubmit(input,deps,state,kept);
   }
  }catch(error){failed(state,error);}
 }
 
 // The new transaction takes the same lock, so it waits for the old session and sees the final state.
-async function confirmSubmit(input,deps,state){
+async function confirmSubmit(input,deps,state,kept){
  let rows;
  try{
   rows=await locked(deps,state,deps.limits.lockTotalMs,async()=>
@@ -342,7 +342,8 @@ async function confirmSubmit(input,deps,state){
  if(!row)refuse('SMALL_RUN_OUTCOME_UNKNOWN');
  applyRow(state.report,row);
  state.report.confirmed_by_read=true;
- succeeded(state,'SUBMITTED');
+ // The lost commit may belong to a repeated call, or another writer may have stored the same request first.
+ succeeded(state,kept.existing||row.run_id!==kept.run_id?'EXISTING':'SUBMITTED');
 }
 
 async function readSmallRun(input,deps,state){

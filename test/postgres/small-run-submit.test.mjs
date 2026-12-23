@@ -636,6 +636,20 @@ check('a lost commit answer: SUBMIT reads the same key and never submits again',
   await target.close();
 });
 
+check('a lost commit answer of a repeated SUBMIT: the job existed before, so EXISTING',async()=>{
+  const target=await world(),requestKey=key();
+  const contractHash=await plannedHash(target,requestKey);
+  const first=await submit(target,requestKey,contractHash,{outcome:'SUBMITTED'});
+  const line=await relay(target,{lose:'answer'});
+  try{
+    const report=await unchanged(target,()=>run(target,input('SUBMIT',requestKey,{contractHash}),
+      {env:line.env,exit:0,outcome:'EXISTING'}));
+    assert.equal(line.lost(),1);assert.equal(report.confirmed_by_read,true);
+    assert.equal(report.run_id,first.run_id);
+  }finally{await line.close();}
+  await target.close();
+});
+
 check('a COMMIT that never arrived: the read waits for the old session and reports NOT_STORED',async()=>{
   const target=await world(),requestKey=key();
   const contractHash=await plannedHash(target,requestKey);
@@ -703,6 +717,21 @@ check('CANCEL with a lost commit answer: once more, and a final job is not chang
     }finally{await line.close();}
     await target.close();
   }
+});
+
+check('CANCEL with a lost commit answer and no second try: UNKNOWN, never REFUSED',async()=>{
+  const target=await world(),requestKey=key();
+  const contractHash=await plannedHash(target,requestKey);
+  const submitted=await submit(target,requestKey,contractHash);
+  const line=await relay(target,{lose:'answer',thenUnreadable:true});
+  try{
+    const report=await run(target,input('CANCEL',requestKey,{contractHash}),{env:line.env,outcome:'UNKNOWN'});
+    assert.equal(line.lost(),1);assert.notEqual(report.refusal,null);
+    // The cancel did take effect, so an answer like "refused, nothing written" would be wrong.
+    assert.deepEqual(await statuses(target,submitted.run_id),{job:'CANCELLED',foundation:'CANCELLED'});
+  }finally{await line.close();}
+  await run(target,input('CANCEL',requestKey,{contractHash}),{exit:0,outcome:'ALREADY_FINAL'});
+  await target.close();
 });
 
 check('CANCEL of a running job: final only when the worker has stopped',async()=>{
