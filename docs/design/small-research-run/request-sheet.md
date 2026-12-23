@@ -159,3 +159,17 @@ READ, a repeated SUBMIT and CANCEL of a final job write nothing. Each PLAN try t
 **C12 Tests.** Real PostgreSQL, synthetic bars, P2: every refusal of C10; two PLANs give one hash; a live worker with a 3 s health probe, where PLAN, SUBMIT and CANCEL succeed with one job; a wrong hash changes no count; a lost answer at COMMIT; a repeated SUBMIT; no private value in the output. The program runs as the runtime role that the grant script of P2 sets up.
 
 Not covered by the local tests: the stored run of the server was written by an older release. The test run is written by P2 itself, so the first PREP is the first proof that the program can rebuild a request from the older row.
+
+## 8. Answers of the start test
+
+The start test (package 4, `tools/small-run/start-test-source.mjs`, design in [linux-rehearsal.md](linux-rehearsal.md), section 4) prints one JSON line. The caller reads the exit first, then `refusal`.
+
+| Exit | `outcome` | `refusal` | Meaning for the caller |
+| --- | --- | --- | --- |
+| 0 | `STARTED` | none | three tries ran, both time bars were met, nothing stayed |
+| 2 | `REFUSED` | a refusal of PLAN (C10), `SMALL_RUN_INPUT_INVALID` | no process was started |
+| 2 | `REFUSED` | `SMALL_RUN_START_ENVIRONMENT`, `_NOT_CLEAN` | no process was started; the settings, the owner of the storage folder or the clean start did not fit |
+| 2 | `REFUSED` | `SMALL_RUN_START_STORAGE`, `_GATE`, `_PROCESS`, `_RESPONSE`, `_READY_SLOW`, `_BLOCK_SLOW` | the test failed or was too slow; the end check found nothing left |
+| 3 | `UNKNOWN` | `SMALL_RUN_START_STOP_UNPROVEN`, `_CLEANUP`, `_LEFTOVER`, `_INTERRUPTED`, `SMALL_RUN_TIME_LIMIT`, `SMALL_RUN_FAILED` | something may be left; the message ends. `_LEFTOVER` with an empty list of tries means that the state before the first process could not be read |
+
+`SMALL_RUN_START_INTERRUPTED` stands for a signal, a lost database lock or an error outside the test. No line at all counts as exit 3. The outer time limit of the caller must be above 300 s.

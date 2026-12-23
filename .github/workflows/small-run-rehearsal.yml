@@ -1,0 +1,163 @@
+name: Small research run rehearsal
+# Synthetic data only, on a disposable runner. Design: docs/design/small-research-run/linux-rehearsal.md.
+on:
+  push:
+    branches: [codex/fe2b-ci-local-fix]
+    paths:
+      - tools/small-run/**
+      - tools/linux-soak/lines.mjs
+      - tools/linux-soak/classify.mjs
+      - .github/workflows/small-run-rehearsal.yml
+permissions:
+  contents: read
+concurrency:
+  group: small-run-rehearsal-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  rehearsal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: robot_test
+          POSTGRES_PASSWORD: isolated_ci_only
+          POSTGRES_DB: robot_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U robot_test -d robot_test"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      TEST_DATABASE_URL: postgresql://robot_test:isolated_ci_only@127.0.0.1:5432/robot_test
+      SMALL_RUN_RELEASE: ${{ github.workspace }}/release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # The release under test, by its full commit number. The driver checks the commit and the tree.
+      - uses: actions/checkout@v4
+        with:
+          ref: e57963548381768c038986ce1abcc7848f41c6d2
+          path: release
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.12.17'
+      # The job log needs a login, so each setup step names itself in an annotation when it fails.
+      - name: Install the release dependencies
+        working-directory: release
+        timeout-minutes: 5
+        run: |
+          trap 'echo "::error title=SMALL_RUN_REHEARSAL SETUP::release dependencies failed at line $LINENO"' ERR
+          npm ci
+      - name: Install the evaluator packages
+        working-directory: release/quant_lab
+        timeout-minutes: 5
+        run: |
+          trap 'echo "::error title=SMALL_RUN_REHEARSAL SETUP::evaluator packages failed at line $LINENO"' ERR
+          install -d -m 700 "$RUNNER_TEMP/rh" "$RUNNER_TEMP/rh/packages"
+          uv export --help > "$RUNNER_TEMP/uv-export-help.txt"
+          for flag in --frozen --no-dev --no-emit-project --output-file; do
+            grep -q -e "$flag" "$RUNNER_TEMP/uv-export-help.txt"
+          done
+          uv pip install --help > "$RUNNER_TEMP/uv-install-help.txt"
+          for flag in --python --target --require-hashes; do
+            grep -q -e "$flag" "$RUNNER_TEMP/uv-install-help.txt"
+          done
+          uv export --frozen --no-dev --no-emit-project --output-file "$RUNNER_TEMP/req.txt"
+          uv pip install --python /usr/bin/python3.12 --target "$RUNNER_TEMP/rh/packages" --require-hashes -r "$RUNNER_TEMP/req.txt"
+      - name: Start a lingering user manager with delegated controllers
+        timeout-minutes: 5
+        run: |
+          trap 'echo "::error title=SMALL_RUN_REHEARSAL SETUP::user manager failed at line $LINENO"' ERR
+          uid=$(id -u)
+          sudo mkdir -p /etc/systemd/system/user@.service.d
+          printf '[Service]\nDelegate=cpu io memory pids\n' | sudo tee /etc/systemd/system/user@.service.d/50-rehearsal.conf
+          sudo systemctl daemon-reload
+          sudo apt-get update && sudo apt-get install -y dbus-user-session
+          sudo loginctl enable-linger "$USER"
+          wait_for_bus() {
+            for i in $(seq 1 60); do
+              # An if, so that a missing socket leaves the function with status 0 and the step goes on.
+              if [ -S "/run/user/$uid/systemd/private" ] && [ -S "/run/user/$uid/bus" ]; then break; fi
+              sleep 1
+            done
+          }
+          # A user manager that ran before the delegation keeps its old set of controllers: its units then have no
+          # io.max, although cgroup.controllers names io. So it starts again in every case.
+          sudo systemctl restart "user@$uid.service"
+          wait_for_bus
+          dpkg -s dbus-user-session > /dev/null
+          test -S "/run/user/$uid/systemd/private"
+          test -S "/run/user/$uid/bus"
+          controllers="/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/cgroup.controllers"
+          for name in cpu io memory pids; do
+            if ! grep -qw -e "$name" "$controllers"; then
+              echo "::error title=SMALL_RUN_REHEARSAL SETUP::user manager controller missing: $name"
+              exit 1
+            fi
+          done
+      - name: Stage A
+        id: stage_a
+        timeout-minutes: 10
+        run: |
+          export XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
+          exec node tools/small-run/rehearsal/run.mjs A
+      # GitHub keeps at most 10 notice annotations per step, so the 11 lines are published in two steps.
+      - name: Publish the lines of stage A (1 to 10)
+        if: always() && steps.stage_a.outcome != 'skipped'
+        env:
+          PUBLISH_FROM: '1'
+          PUBLISH_TO: '10'
+        run: |
+          f="$RUNNER_TEMP/rh/A.lines"
+          set -- RH_A_MAJORS:80 RH_A_STATUS:80 RH_A_RUNNER:80 RH_A_SOURCE:80 RH_A_PLAN:80 RH_A_S:400 RH_A_N:300 RH_A_C:300 RH_A_CLEAN:80 RH_A_REFUSE:80 RH_A_FAULT:900
+          if [ ! -f "$f" ] || [ "$(wc -l < "$f")" -ne "$#" ]; then
+            echo "::error title=SMALL_RUN_REHEARSAL A::no sanitized summary"
+            exit 1
+          fi
+          n=0
+          for kc in "$@"; do
+            n=$((n + 1)); k="${kc%%:*}"; c="${kc##*:}"
+            line=$(sed -n "${n}p" "$f")
+            if printf '%s\n' "$line" | grep -qE "^${k}=[A-Za-z0-9_.,:/<>-]{1,${c}}\$"; then
+              if [ "$n" -ge "$PUBLISH_FROM" ] && [ "$n" -le "$PUBLISH_TO" ]; then echo "::notice title=SMALL_RUN_REHEARSAL ${k}::${line}"; fi
+            else
+              echo "::error title=SMALL_RUN_REHEARSAL ${k}::bad ${k} line"
+              exit 1
+            fi
+          done
+      - name: Publish the lines of stage A (11)
+        if: always() && steps.stage_a.outcome != 'skipped'
+        env:
+          PUBLISH_FROM: '11'
+          PUBLISH_TO: '11'
+        run: |
+          f="$RUNNER_TEMP/rh/A.lines"
+          set -- RH_A_MAJORS:80 RH_A_STATUS:80 RH_A_RUNNER:80 RH_A_SOURCE:80 RH_A_PLAN:80 RH_A_S:400 RH_A_N:300 RH_A_C:300 RH_A_CLEAN:80 RH_A_REFUSE:80 RH_A_FAULT:900
+          if [ ! -f "$f" ] || [ "$(wc -l < "$f")" -ne "$#" ]; then
+            echo "::error title=SMALL_RUN_REHEARSAL A::no sanitized summary"
+            exit 1
+          fi
+          n=0
+          for kc in "$@"; do
+            n=$((n + 1)); k="${kc%%:*}"; c="${kc##*:}"
+            line=$(sed -n "${n}p" "$f")
+            if printf '%s\n' "$line" | grep -qE "^${k}=[A-Za-z0-9_.,:/<>-]{1,${c}}\$"; then
+              if [ "$n" -ge "$PUBLISH_FROM" ] && [ "$n" -le "$PUBLISH_TO" ]; then echo "::notice title=SMALL_RUN_REHEARSAL ${k}::${line}"; fi
+            else
+              echo "::error title=SMALL_RUN_REHEARSAL ${k}::bad ${k} line"
+              exit 1
+            fi
+          done
+      # A stage that did not start has no lines, so it is named here.
+      - name: Report that stage A was not reached
+        if: always() && steps.stage_a.outcome == 'skipped'
+        run: |
+          echo "::error title=SMALL_RUN_REHEARSAL A::stage A was not reached"
+          exit 1

@@ -10,6 +10,7 @@ This packet describes one small research run on staging (Spot, Paper only). The 
 | [request-sheet.md](request-sheet.md) | the exact request, the request key rule and the code contract |
 | [recovery.md](recovery.md) | what happens and what to do when something fails |
 | [owner-page-th.md](owner-page-th.md) | one page in Thai for the owner |
+| [linux-rehearsal.md](linux-rehearsal.md) | the start test, and a rehearsal of the whole run on a public Linux runner with synthetic data |
 
 Short names: P2 = the source of release `e579635`, the release that staging runs as P'' ([Roadmap](../../ROADMAP.md), entry of 2026-12-20). Code places are paths in P2. Plan = the local plan of 2026-12-23, revision 2.1, with its independent check. It is not tracked. S5 = [checkpoint of 2 October](../../STAGING_STEP5_CHECKPOINT_2026-10-02.md). "Estimate" is a word of the plan and stays an estimate here.
 
