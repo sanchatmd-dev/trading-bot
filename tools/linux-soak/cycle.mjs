@@ -6,7 +6,8 @@
 
 import {bounded,coded,killMain,killUnit,processAlive,resetFailed,sleep,startUnit,stopUnits,unitShow,until}
   from './host.mjs';
-import {isBad,isEarlyStop,isNoRun,leakItems,leakLabel,margin,newDatasetItems,stopProblem} from './classify.mjs';
+import {isBad,isEarlyStop,isNoRun,leakItems,leakLabel,lookWord,margin,newDatasetItems,resultProblem,stopProblem}
+  from './classify.mjs';
 import {claimRow,createSampler,jobState,logSize,parseTerminal,productUnits,readFrom,readyLines,storeState}
   from './observe.mjs';
 
@@ -61,21 +62,37 @@ const blankRecord=kind=>({kind,jobId:null,step:null,jobStatus:null,diagnostic:nu
   answer:null,offsetMs:null,launchAtSignal:null,spawned:false,miss:false,regMs:null,goneMs:null,marginMs:null,
   terminal:null,terminalCount:0,launches:[],operations:[],unit:null,unitResult:null,leakItems:[],label:'',
   early:false,noRun:false,late:false,broken:null,deviation:null,fatal:false,newRecords:0,datasetTotal:0,
-  readinessRecords:0,readinessFileSizes:[],recordFrom:null,unitsLater:null});
+  readinessRecords:0,readinessFileSizes:[],recordFrom:null,unitsLater:null,delayMs:null,over:false});
 
 const closedBooks=state=>state.launches.every(value=>value==='STOP_PROVEN')&&
   state.operations.every(value=>value==='SETTLED'||value==='CRASHED');
 
+/** Waits until delayMs after the run start and then reads the job once more. */
+export async function lastLook(read,{startedAt,delayMs,clock=Date.now,pause=sleep}){
+  const target=startedAt+delayMs;
+  // A timer may fire a little early, so look at the clock again.
+  while(clock()<target)await pause(Math.ceil(target-clock()));
+  const row=await read();
+  return {row,word:lookWord(row)};
+}
+
 /**
  * One job and one stop. kind 'cancel' cancels through the product service; kind 'term' sends SIGTERM to the
  * main process of the worker (act 'none' sends nothing and waits for the terminal line instead).
+ * With a number as delayMs the signal waits until that many ms after the run start.
  * A failure before the act is `broken`; a failure after it is `deviation`.
  */
-export async function actAndStop(ctx,kind,{act='signal'}={}){
+export async function actAndStop(ctx,kind,{act='signal',delayMs=null}={}){
   const record=blankRecord(kind),{waits}=ctx,{db,storeRoot}=ctx.world;
-  let worker=null,sampler=null,baseline=null,probeRecords=[],signalAt=null,acted=false,startTried=false;
+  let worker=null,sampler=null,baseline=null,probeRecords=[],signalAt=null,acted=false,looked=false,startTried=false;
   const mark=word=>{record.step=word;ctx.step(word);};
   const deviate=word=>{record.deviation??=word;};
+  const refuse=(row,when)=>{
+    // The authority refuses every job of this world, so more cycles would only repeat it.
+    if(row.diagnostic==='AUTHORIZATION_REVOKED'){record.fatal=true;record.diagnostic=row.diagnostic;}
+    return coded('CLAIM_UNEXPECTED',`${when} gave status ${row.status} diagnostic ${row.diagnostic}`);
+  };
+  record.delayMs=delayMs;
   try{
     mark('enqueue');
     baseline=await storeState(storeRoot);
@@ -91,20 +108,27 @@ export async function actAndStop(ctx,kind,{act='signal'}={}){
     const first=await until(async()=>{
       const row=await claimRow(db,record.jobId);
       return row.status==='QUEUED'?null:row;
-    },15000,100);
+    },15000,delayMs===null?100:10);
     if(!first)throw coded('CLAIM_TIMEOUT','The job was not claimed in time');
     // With act 'none' nothing has to reach a running job: a start that already failed is what is wanted.
     const running=first.status==='RUNNING'&&first.attempts===1&&first.leased&&!!first.runStartedAt;
     const ownStop=act==='none'&&first.status==='STOPPING'&&first.attempts===1;
     if(!ownStop&&first.status==='STOPPING'&&first.attempts===1&&!first.diagnostic)record.late=true;
-    else if(!ownStop&&!running){
-      const error=coded('CLAIM_UNEXPECTED',`Claim gave status ${first.status} diagnostic ${first.diagnostic}`);
-      // The authority refuses every job of this world, so more cycles would only repeat it.
-      if(first.diagnostic==='AUTHORIZATION_REVOKED'){record.fatal=true;record.diagnostic=first.diagnostic;}
-      throw error;
-    }else{
+    else if(!ownStop&&!running)throw refuse(first,'Claim');
+    else{
+      let atSignal=first;
+      if(delayMs!==null){
+        const look=await lastLook(()=>bounded(claimRow(db,record.jobId),15000,'LOOK_HUNG'),
+          {startedAt:first.runStartedAt,delayMs});
+        if(look.word==='unexpected'){
+          // The job failed by itself: no signal, but what it left behind still counts.
+          looked=true;
+          throw refuse(look.row,`The look ${delayMs} ms after the run start, attempts ${look.row.attempts},`);
+        }
+        atSignal=look.row;record.over=look.word==='over';
+      }
       acted=true;
-      record.launchAtSignal=first.launch;
+      record.launchAtSignal=atSignal.launch;
       if(kind==='cancel'){
         mark('answer');
         signalAt=Date.now();
@@ -189,7 +213,7 @@ export async function actAndStop(ctx,kind,{act='signal'}={}){
     if(store.readinessRecords.length)
       record.recordFrom=store.readinessRecords.some(name=>!probeRecords.includes(name))?'job':'probe';
     record.released=state.released;
-    if(acted||record.late){
+    if(acted||record.late||looked){
       record.leakItems=leakItems({store,units:units.length,jobStatus:state.status,launches:state.launches,
         operations:state.operations,released:state.released,newDataset:dataset});
       record.label=leakLabel(record.leakItems,{terminal:found.record,unitResult:record.unitResult,signalAt,spawnAt,
@@ -199,9 +223,8 @@ export async function actAndStop(ctx,kind,{act='signal'}={}){
     }
     if(acted&&stopProblem({terminal:found.record,launches:state.launches}))deviate('proof');
     if(acted&&kind==='term'&&act==='signal'){
-      if(state.status!=='CANCELLED'||state.hasResult||state.attempts!==1)deviate('result');
-      // A job that ended before the run call writes no line; it then carries the reason itself.
-      if(found.count!==1&&!(found.count===0&&state.diagnostic&&!state.launches.length))deviate('line');
+      const problem=resultProblem({...state,over:record.over,lines:found.count});
+      if(problem)deviate(problem);
     }
   }catch(error){
     if(acted)deviate('collect');else record.broken??='collect';
@@ -273,7 +296,7 @@ export async function fullCycle(ctx,{repeatLimit=0}={}){
   return cycle;
 }
 
-export async function shortCycle(ctx){
-  const j2=await actAndStop(ctx,'term');
+export async function shortCycle(ctx,options){
+  const j2=await actAndStop(ctx,'term',options);
   return {type:'short',j1:null,j2,tries:1,restart:null,stores:{b:j2.broken?null:j2.leakItems}};
 }

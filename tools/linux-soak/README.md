@@ -38,12 +38,18 @@ other settings. The I/O limit of the worker and of the calculation unit is 512 K
 | `smoke` | One full cycle with long waits. Both stops must come within 500 ms after the run start. The SIGTERM must meet a started unit; for the cancel, `LS_J1` says whether it did (`spawn_yes`). |
 | `plain` | A bench of 200 harmless units, then full and short cycles for the given minutes. |
 | `control` | Positive controls: `systemd-run` is delayed by 5 seconds, or fails at once. Both must leave a leak. |
+| `sweep` | Short cycles for the given minutes, with the SIGTERM at 16 chosen moments: 0, 50, 100, 150, 200, 300, 400, 500, 600, 800, 1000, 1250, 1500, 2000, 2500 and 3000 ms after the run start. No bench. The cycles take the 16 moments in turn; each shard starts 8 moments further on. A moment before the first sight of the claim is used as soon as the claim is seen; `off_p50` shows the real offset. |
+
+A job of set `sweep` can end by itself before its moment comes. The tool looks at the job once more just before
+the signal; if the job has ended, the signal is sent all the same and the stop counts as `over`. Such a stop is
+not an early stop, and its job state and terminal line are not judged. The unit stop, what stayed behind and the
+product's own stop proof are still judged.
 
 ## Reading the lines
 
 Each job publishes its lines as notice annotations named `LINUX_SOAK <set> <shard> <KEY>`. A value is a list of
-`name_value` items. `none` means empty and `other` means a word that the tool does not know. The set `plain` runs
-in four shards; each shard is a job of its own with its own numbers and its own verdict.
+`name_value` items. `none` means empty and `other` means a word that the tool does not know. The sets `plain` and
+`sweep` run in two shards each; each shard is a job of its own with its own numbers and its own verdict.
 
 | Line | Content |
 | --- | --- |
@@ -56,13 +62,15 @@ in four shards; each shard is a job of its own with its own numbers and its own 
 | `LS_LEAK`, `LS_CASES` | What stayed behind, and the case of each leaking stop. |
 | `LS_RATE` | Leaks of started units per kind, and the 95 % upper bound when there was no leak. |
 | `LS_REG` | Time from spawn to registration (bench and cycles), and the smallest margin of the 3,000 ms window. |
+| `LS_C01` to `LS_C16` | Set `sweep`, one line per moment (`at_` ms): stops with a signal (`n`), with a started unit (`spawn`), after the job had ended (`over`), early stops, leaking stops, stops that left new data set records (`dsleft`), payload already released in the last look (`rel`), and the offsets and stop times. A moment that no cycle reached has `n_0` and `none`. |
 | `LS_FIRST` | All fields of the first leak. |
-| `LS_VERDICT` | Verdict and number of stops for SIGTERM (`term`) and for cancel, and `asday`. |
+| `LS_VERDICT` | Verdict and number of stops for SIGTERM (`term`) and for cancel, and `asday`. In set `sweep`: the verdict, the stops with a started unit (`n`), the moments with enough of them (`cells`), `over`, `early` and `asday`. |
 | `LS_FAULT` | The first error: step, name, code, message, and the last error in the worker log or its last three lines. |
 
 Only stops with a started unit count for the bound. SIGTERM stops and cancels have separate numbers and
 separate bounds; one does not speak for the other. The bound assumes independent stops with one constant rate.
-It holds only for this runner and this load; zero leaks does not mean that the rate is zero.
+It holds only for this runner and this load; zero leaks does not mean that the rate is zero. In set `sweep` the
+bound also counts `over` stops, which test no stop of a running job.
 
 `PASS` needs at least 100 SIGTERM stops and 8 cancels with a started unit, no leak, no deviation and no broken
 cycle. Data set records or pending folders that a stopped calculation leaves after its payload was released are
@@ -73,13 +81,19 @@ or that no margin could be measured. `asday` counts the cycles that would also p
 stopped job cancelled with no diagnostic and no result after one attempt, a clean unit stop, no leak and at most
 two new data set records per job.
 
+Set `sweep` has its own rule. `PASS` needs no leak, no deviation and no broken cycle, at least 10 stops with a
+signal at every moment, and at least 10 moments that each have 10 or more stops of a started unit whose job was still
+running, so neither `over` nor early. Otherwise the word is `SMALL_N`. Early stops do not fail the set. The low margin rule of `plain` is not
+used: the set has no bench and judges no margin.
+
 ## What a green result does not prove
 
 - Registration time and load of any other host.
 - A host with other write-back settings, another file system or another systemd version.
 - Stop moments that the runs did not hit. A narrow bad window can be missed.
 - A start with cold files. The tool reads the program files first, and the user manager is new and idle.
-- A stop during the calculation. All stops come at the start of the run; `at_released` in `LS_COUNT` shows how
-  many came later.
+- A stop during the calculation at any other moment. The stops of `smoke` and `plain` come at the start of the
+  run. Set `sweep` covers chosen moments up to 3 seconds after the run start, with about 50 stops each per shard; a
+  narrow bad window can still be missed, and a moment after the end of the job tests no stop of the calculation.
 - `systemctl stop` while a job runs. The tool sends SIGTERM to the main process with `systemctl kill`.
 - Any behaviour of a release other than the tested commit.

@@ -4,7 +4,10 @@
 // empty value becomes `none`. The one exception is LS_FAULT, which holds an error text after every character
 // outside a small set has been replaced.
 
-import {percentile,upperBoundZero} from './classify.mjs';
+import {percentile,SWEEP_OFFSETS,upperBoundZero} from './classify.mjs';
+
+/** One line per cell of set sweep: LS_C01 for the first offset and so on. */
+const CELL_KEYS=SWEEP_OFFSETS.map((_,index)=>'LS_C'+String(index+1).padStart(2,'0'));
 
 export const SETS=Object.freeze({
   smoke:Object.freeze([['LS_ENV',200],['LS_SETUP',300],['LS_STAGE',80],['LS_J1',420],['LS_J2',420],
@@ -14,6 +17,9 @@ export const SETS=Object.freeze({
     ['LS_FIRST',700],['LS_VERDICT',160],['LS_FAULT',900]]),
   control:Object.freeze([['LS_ENV',200],['LS_SETUP',300],['LS_STAGE',80],['LS_CA',420],['LS_CB',420],
     ['LS_CONTROL',60],['LS_FAULT',900]]),
+  sweep:Object.freeze([['LS_ENV',200],['LS_SETUP',300],['LS_STAGE',80],['LS_COUNT',160],['LS_LEAK',240],
+    ['LS_RATE',160],['LS_CASES',240],['LS_PROOF',300],['LS_STOPMS',160],...CELL_KEYS.map(key=>[key,260]),
+    ['LS_FIRST',700],['LS_VERDICT',160],['LS_FAULT',900]]),
 });
 
 /** Set-up parts in the order in which the driver runs them. */
@@ -249,7 +255,23 @@ const verdictTokens=verdict=>[
   `early_${num(verdict?.early??0)}`,`nospawn_${num(verdict?.nospawn??0)}`,
 ];
 
+const sweepTokens=sweep=>[
+  `sweep_${word(sweep?.verdict??'NOT_DONE',WORDS.verdict)}_n_${num(sweep?.n??0)}`,
+  `cells_${num(sweep?.cells??0)}of${SWEEP_OFFSETS.length}`,`over_${num(sweep?.over??0)}`,
+  `early_${num(sweep?.early??0)}`,`asday_${num(sweep?.asday??0)}of${num(sweep?.cycles??0)}`,
+];
+
+/** A cell that no record reached has n_0 and none for every other number. */
+function cellTokens(offset,cell){
+  const reached=!!cell?.seen;
+  const of=name=>`${name==='spawned'?'spawn':name}_${num(reached?cell[name]:null)}`;
+  return [`at_${offset}`,`n_${num(reached?cell.n:0)}`,
+    ...['spawned','over','early','leak','dsleft','rel'].map(of),
+    ...spread('off_',cell?.offsets,[50,'max']),...spread('stop_',cell?.stopMs,[50,'max'])];
+}
+
 const VALUES={
+  ...Object.fromEntries(CELL_KEYS.map((key,index)=>[key,state=>cellTokens(SWEEP_OFFSETS[index],state.cells?.[index])])),
   LS_ENV:state=>envTokens(state.env??{}),
   LS_SETUP:state=>setupTokens(state.setup),
   LS_STAGE:state=>[`stage_${word(state.stage?.word,WORDS.stepWord)}`,`cycle_${num(state.stage?.cycle??0)}`],
@@ -268,7 +290,7 @@ const VALUES={
   LS_REG:state=>regTokens(state.reg),
   LS_STOPMS:state=>stopMsTokens(state.stopMs),
   LS_FIRST:state=>firstTokens(state.first),
-  LS_VERDICT:state=>verdictTokens(state.verdict),
+  LS_VERDICT:(state,set)=>set==='sweep'?sweepTokens(state.sweep):verdictTokens(state.verdict),
   LS_CA:state=>recordTokens(state.ca),
   LS_CB:state=>recordTokens(state.cb),
   LS_CONTROL:state=>[word(state.control?.verdict??'NOT_DONE',WORDS.verdict),
@@ -281,7 +303,7 @@ export const linePattern=(key,cap)=>new RegExp(`^${key}=[A-Za-z0-9_.,:${key==='L
 export function render(set,state){
   return SETS[set].map(([key,cap])=>{
     let value;
-    try{value=key==='LS_FAULT'?faultText(state.fault):fit(VALUES[key](state),cap);}catch{value='other';}
+    try{value=key==='LS_FAULT'?faultText(state.fault):fit(VALUES[key](state,set),cap);}catch{value='other';}
     const line=`${key}=${value}`;
     return linePattern(key,cap).test(line)?line:`${key}=other`;
   });

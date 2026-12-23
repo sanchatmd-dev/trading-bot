@@ -127,8 +127,27 @@ export function stopProblem({terminal,launches}){
   return !!stop&&!(stop.physicalStopped===true&&stop.cleanup==='DONE'&&stop.cleanupCause==='NONE');
 }
 
-/** The job ended by its own stop before the signal had an effect. */
-export const isEarlyStop=({jobStatus,diagnostic,leakItems:items})=>jobStatus==='CANCELLED'&&!!diagnostic&&!items.length;
+/** The job ended by its own stop before the signal had an effect. A job that had ended before the signal has not. */
+export const isEarlyStop=({over,jobStatus,diagnostic,leakItems:items})=>
+  !over&&jobStatus==='CANCELLED'&&!!diagnostic&&!items.length;
+
+/** What the last look before a delayed SIGTERM saw: the job still runs, it has ended by itself, or neither. */
+export const lookWord=({status,attempts,diagnostic})=>{
+  if(attempts!==1)return 'unexpected';
+  if(status==='RUNNING'||status==='STOPPING')return 'running';
+  return (status==='CANCELLED'||status==='SUCCEEDED')&&!diagnostic?'over':'unexpected';
+};
+
+/**
+ * The first thing that is wrong with a job that was stopped by SIGTERM, or null. `over` says that the job had ended
+ * by itself before the signal; its job state and its terminal lines are then not judged.
+ */
+export function resultProblem({over,status,hasResult,attempts,diagnostic,launches,lines}){
+  if(over)return null;
+  if(status!=='CANCELLED'||hasResult||attempts!==1)return 'result';
+  // A job that ended before the run call writes no line; it then carries the reason itself.
+  return lines!==1&&!(lines===0&&diagnostic&&!launches.length)?'line':null;
+}
 
 /** How much of the 3,000 ms window was left, at most: the product needs one full `systemctl show` answer. */
 export const margin=({registeredAt,signalAt,spawnAt,showMs})=>
@@ -149,6 +168,24 @@ export function kindVerdict({done=true,leaks,n,min,broken,deviations,lowMargin,e
 }
 
 export const passed=verdict=>verdict==='PASS'||verdict==='PASS_WITH_EARLY_STOP';
+
+/** Set sweep: the moments of the SIGTERM in ms after the run start, one per cell. */
+export const SWEEP_OFFSETS=Object.freeze([0,50,100,150,200,300,400,500,600,800,1000,1250,1500,2000,2500,3000]);
+export const CELL_MINIMUM=10,CELLS_MINIMUM=10;
+
+/** The cell of a cycle. Each shard starts 8 cells further on. */
+export const sweepCell=(index,shard)=>(index+(shard-1)*8)%SWEEP_OFFSETS.length;
+
+/** The cells that hold enough stops of a started unit whose job was still running, neither ended nor early. */
+export const liveCells=cells=>cells.filter(cell=>cell.live>=CELL_MINIMUM).length;
+
+export function sweepVerdict({done=true,leaks,deviations,broken,cells}){
+  if(leaks>0)return 'LEAK';
+  if(deviations>0)return 'DEVIATION';
+  if(broken>0)return 'BROKEN';
+  if(!done)return 'NOT_DONE';
+  return cells.some(cell=>cell.n<CELL_MINIMUM)||liveCells(cells)<CELLS_MINIMUM?'SMALL_N':'PASS';
+}
 
 const bad=record=>!!record&&(record.leakItems.length>0||!!record.deviation||!!record.broken);
 export const isBad=bad;

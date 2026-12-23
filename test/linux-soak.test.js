@@ -3,8 +3,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {asDay,caseLabel,controlVerdict,isBad,isEarlyStop,isNoRun,kindVerdict,leakItems,leakLabel,margin,passed,
-  percentile,smokeVerdict,stopProblem,storeSummary,upperBoundZero} from '../tools/linux-soak/classify.mjs';
+import {asDay,caseLabel,controlVerdict,isBad,isEarlyStop,isNoRun,kindVerdict,leakItems,leakLabel,lookWord,margin,
+  passed,percentile,resultProblem,smokeVerdict,stopProblem,storeSummary,SWEEP_OFFSETS,sweepCell,sweepVerdict,
+  upperBoundZero} from '../tools/linux-soak/classify.mjs';
+import {lastLook} from '../tools/linux-soak/cycle.mjs';
 import {assertRunner,deviceNumber,diskOf,environmentText,parseShow,unitText} from '../tools/linux-soak/host.mjs';
 import {caseGroup,cleanFault,linePattern,PARTS,recordTokens,render,SETS,tellingLines,WORDS}
   from '../tools/linux-soak/lines.mjs';
@@ -345,6 +347,9 @@ function hostileState(HOSTILE){
     control:{verdict:HOSTILE,a:HOSTILE,b:HOSTILE},counts:numbers,leaks:numbers,cases:numbers,
     rate:{term:{leaks:HOSTILE,n:HOSTILE},cancel:{leaks:HOSTILE,n:HOSTILE},early:HOSTILE,nospawn:HOSTILE},
     proof:{proofs:numbers,stages:numbers},offsets:{term:[HOSTILE],cancel:[HOSTILE]},
+    cells:SWEEP_OFFSETS.map(()=>({seen:HOSTILE,n:HOSTILE,spawned:HOSTILE,over:HOSTILE,early:HOSTILE,leak:HOSTILE,
+      dsleft:HOSTILE,rel:HOSTILE,offsets:[HOSTILE],stopMs:[HOSTILE]})),
+    sweep:{verdict:HOSTILE,n:HOSTILE,cells:HOSTILE,over:HOSTILE,early:HOSTILE,asday:HOSTILE,cycles:HOSTILE},
     reg:{bench:[HOSTILE],show:[HOSTILE],cycles:[HOSTILE],margins:[HOSTILE]},stopMs:[HOSTILE],
     first:{cycle:HOSTILE,record},
     verdict:{term:{verdict:HOSTILE,n:HOSTILE},cancel:{verdict:HOSTILE,n:HOSTILE},asday:HOSTILE,cycles:HOSTILE,
@@ -502,4 +507,155 @@ test('linux soak: the sampler times the client and its unit',()=>{
   const step=()=>{now++;sampler.tick();};
   step();pids=[10,11];step();names[11]='systemd-run';step();folders=[UNIT];step();pids=[10];step();folders=[];step();
   assert.deepEqual(sampler.seen,{spawnAt:3,clientGoneAt:5,clientSeenAt:4,registeredAt:4,unitGoneAt:6});
+});
+
+test('linux soak: the delayed signal waits for its moment and then looks once more',async()=>{
+  assert.deepEqual(SWEEP_OFFSETS,[0,50,100,150,200,300,400,500,600,800,1000,1250,1500,2000,2500,3000]);
+  const row={status:'RUNNING',attempts:1,diagnostic:null,launch:'RELEASED'};
+  const run=async(delayMs,{early=0,at=5000}={})=>{
+    let now=at;
+    const pauses=[];
+    const look=await lastLook(async()=>({...row,readAt:now}),{startedAt:5000,delayMs,clock:()=>now,
+      // A timer that fires `early` ms too soon, once.
+      pause:async ms=>{pauses.push(ms);now+=pauses.length===1?ms-early:ms;}});
+    return {pauses,look};
+  };
+  const waited=await run(800,{early:1});
+  assert.deepEqual(waited.pauses,[800,1]);
+  assert.equal(waited.look.row.readAt,5800);
+  assert.equal(waited.look.word,'running');
+  assert.deepEqual((await run(0,{at:5003})).pauses,[]);
+  // A start time with a part of a ms is never cut short.
+  assert.deepEqual((await run(10.4)).pauses,[11]);
+
+  const word=change=>lookWord({...row,...change});
+  assert.equal(word({status:'STOPPING'}),'running');
+  assert.equal(word({status:'STOPPING',diagnostic:'RESEARCH_INTERRUPTED'}),'running');
+  assert.equal(word({status:'SUCCEEDED'}),'over');
+  assert.equal(word({status:'CANCELLED'}),'over');
+  for(const change of [{status:'CANCELLED',diagnostic:'DEADLINE_EXCEEDED'},{status:'SUCCEEDED',diagnostic:'X'},
+    {status:'FAILED'},{status:'QUEUED'},{status:'PAUSED'},{attempts:2},{status:'CANCELLED',attempts:2}])
+    assert.equal(word(change),'unexpected',JSON.stringify(change));
+});
+
+test('linux soak: a job that had ended before the signal is not judged by its job state',()=>{
+  const state={status:'CANCELLED',hasResult:false,attempts:1,diagnostic:null,launches:['STOP_PROVEN'],lines:1};
+  assert.equal(resultProblem(state),null);
+  for(const change of [{status:'SUCCEEDED'},{hasResult:true},{attempts:2}]){
+    assert.equal(resultProblem({...state,...change}),'result',JSON.stringify(change));
+    assert.equal(resultProblem({...state,...change,over:true}),null,JSON.stringify(change));
+  }
+  for(const change of [{lines:0},{lines:2},{lines:0,diagnostic:'RESEARCH_INTERRUPTED'}]){
+    assert.equal(resultProblem({...state,...change}),'line',JSON.stringify(change));
+    assert.equal(resultProblem({...state,...change,over:true}),null,JSON.stringify(change));
+  }
+  assert.equal(resultProblem({...state,lines:0,diagnostic:'RESEARCH_INTERRUPTED',launches:[]}),null);
+  const early={jobStatus:'CANCELLED',diagnostic:'RESEARCH_INTERRUPTED',leakItems:[]};
+  assert.equal(isEarlyStop(early),true);
+  assert.equal(isEarlyStop({...early,over:true}),false);
+  // The unit stop and what stayed behind still count for such a record.
+  assert.equal(isBad({leakItems:[],deviation:'stop',broken:null,over:true}),true);
+  assert.equal(isBad({leakItems:['lock'],deviation:null,broken:null,over:true}),true);
+  assert.equal(isBad({leakItems:[],deviation:null,broken:null,over:true}),false);
+});
+
+const cycleAt=(delayMs,extra)=>({type:'short',j1:null,j2:stopRecord({delayMs,...extra}),restart:null});
+
+test('linux soak: the lines of the sweep set',()=>{
+  const keys=SETS.sweep.map(([key])=>key);
+  assert.equal(keys.length,28);
+  assert.deepEqual(keys.slice(0,9),['LS_ENV','LS_SETUP','LS_STAGE','LS_COUNT','LS_LEAK','LS_RATE','LS_CASES',
+    'LS_PROOF','LS_STOPMS']);
+  assert.deepEqual(keys.slice(9,25),
+    Array.from({length:16},(_,index)=>'LS_C'+String(index+1).padStart(2,'0')));
+  assert.deepEqual(keys.slice(25),['LS_FIRST','LS_VERDICT','LS_FAULT']);
+  assert.ok(SETS.sweep.slice(9,25).every(([,cap])=>cap===260));
+
+  const state=blankState();
+  const at=(offsetMs,stopMs,extra)=>cycleAt(200,{offsetMs,launchAtSignal:'RELEASED',
+    terminal:{stop:{stopMs}},...extra});
+  tally(state,at(231,48));
+  tally(state,at(262,95,{newRecords:1}));
+  tally(state,at(240,50,{over:true,launchAtSignal:'STOP_PROVEN'}));
+  tally(state,at(220,null,{spawned:false,early:true,launchAtSignal:'INTENT_RECORDED',terminal:null}));
+  tally(state,at(null,null,{offsetMs:null,late:true,spawned:false,leakItems:['lock'],terminal:null}));
+  tally(state,at(999,999,{broken:'claim'}));
+  assert.equal(lineOf('sweep',state,'LS_C05'),
+    'LS_C05=at_200,n_4,spawn_3,over_1,early_1,leak_1,dsleft_1,rel_2,off_p50_231,off_max_262,stop_p50_50,stop_max_95');
+  assert.equal(lineOf('sweep',state,'LS_C01'),'LS_C01=at_0,n_0,spawn_none,over_none,early_none,leak_none,'+
+    'dsleft_none,rel_none,off_p50_none,off_max_none,stop_p50_none,stop_max_none');
+  assert.equal(state.cells[4].live,2);
+  // A job that was already stopping by itself tests no signal, so its stop is not live.
+  const own=blankState();
+  tally(own,at(210,40,{early:true}));
+  assert.deepEqual([own.cells[4].spawned,own.cells[4].live],[1,0]);
+  // A job that failed by itself before its moment gets no signal, but what it left behind counts.
+  tally(own,at(null,null,{offsetMs:null,broken:'claim',leakItems:['lock'],terminal:null}));
+  assert.deepEqual([own.counts.broken,own.rate.term.leaks,own.leaks.lock,own.cells[4].leak,own.cells[4].n],[1,1,1,1,1]);
+  assert.equal(conclude('sweep',own,{done:true}),false);
+  assert.equal(own.sweep.verdict,'LEAK');
+  // A record of another set belongs to no cell.
+  assert.equal(plainRun(3,1).cells.reduce((sum,cell)=>sum+cell.seen,0),0);
+});
+
+test('linux soak: every word of the sweep verdict has its row',()=>{
+  const cells=(change={})=>SWEEP_OFFSETS.map((_,index)=>({n:10,live:index<10?10:0,...change[index]}));
+  const base={leaks:0,deviations:0,broken:0,cells:cells()};
+  const rows=[['PASS',{}],['LEAK',{leaks:1,deviations:1}],['DEVIATION',{deviations:1,broken:1}],
+    ['BROKEN',{broken:1,done:false}],['NOT_DONE',{done:false,cells:cells({0:{n:0}})}],
+    ['SMALL_N',{cells:cells({15:{n:9,live:0}})}],['SMALL_N',{cells:cells({9:{live:9}})}]];
+  for(const [wanted,change] of rows){
+    assert.equal(sweepVerdict({...base,...change}),wanted,JSON.stringify(change));
+    assert.ok(WORDS.verdict.includes(wanted));
+  }
+});
+
+test('linux soak: counting and verdict of the sweep set',()=>{
+  assert.deepEqual([0,1,7,8,15,16].map(index=>sweepCell(index,1)),[0,1,7,8,15,0]);
+  assert.deepEqual([0,7,8].map(index=>sweepCell(index,2)),[8,15,0]);
+
+  // Ten stops at every moment; the last six moments lie after the end of the job.
+  const sweepRun=()=>{
+    const state=blankState();
+    SWEEP_OFFSETS.forEach((delayMs,index)=>{
+      for(let count=0;count<10;count++)tally(state,cycleAt(delayMs,{over:index>=10}));
+    });
+    return state;
+  };
+  const state=sweepRun();
+  assert.equal(conclude('sweep',state,{done:true}),true);
+  assert.equal(lineOf('sweep',state,'LS_VERDICT'),
+    'LS_VERDICT=sweep_PASS_n_160,cells_10of16,over_60,early_0,asday_160of160');
+
+  // Early stops and no margin at all do not keep the set red.
+  const early=sweepRun();
+  tally(early,cycleAt(0,{spawned:false,early:true,diagnostic:'RESEARCH_INTERRUPTED'}));
+  early.reg.margins.length=0;
+  assert.equal(conclude('sweep',early,{done:true}),true);
+  assert.match(lineOf('sweep',early,'LS_VERDICT'),/^LS_VERDICT=sweep_PASS_n_160,.*,early_1,asday_160of161$/);
+
+  const red=(change,done={done:true})=>{
+    const run=sweepRun();
+    change(run);
+    assert.equal(conclude('sweep',run,done),false);
+    return run.sweep.verdict;
+  };
+  assert.equal(red(run=>tally(run,cycleAt(0,{leakItems:['lock'],over:true}))),'LEAK');
+  assert.equal(red(run=>tally(run,cycleAt(0,{deviation:'stop',over:true}))),'DEVIATION');
+  assert.equal(red(run=>tally(run,cycleAt(0,{broken:'claim'}))),'BROKEN');
+  assert.equal(red(()=>{},{done:false,failedPart:'storage'}),'BROKEN');
+  assert.equal(red(()=>{},{done:false}),'NOT_DONE');
+  assert.equal(red(run=>{run.cells[15].n=9;}),'SMALL_N');
+  // A moment with ten stops of which one came after the end of the job holds only nine that count.
+  assert.equal(red(run=>{run.cells[9].live=9;}),'SMALL_N');
+});
+
+test('linux soak: the shard argument',()=>{
+  const args=(set,...extra)=>parseArgs([set,'--release','r','--dir','d','--sysctl-before','s',...extra]);
+  assert.equal(args('sweep').shard,1);
+  assert.equal(args('sweep','--shard','2').shard,2);
+  assert.equal(args('sweep','--shard','99').shard,99);
+  assert.equal(args('plain','--shard','2').shard,2);
+  for(const value of ['0','100','1.5','-1','01','two',''])
+    assert.throws(()=>args('sweep','--shard',value),{code:'USAGE'},value);
 });

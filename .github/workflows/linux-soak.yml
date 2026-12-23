@@ -22,8 +22,8 @@ jobs:
           - {set: control, shard: 1, minutes: 0, runlimit: 10, limit: 18}
           - {set: plain, shard: 1, minutes: 40, runlimit: 52, limit: 70}
           - {set: plain, shard: 2, minutes: 40, runlimit: 52, limit: 70}
-          - {set: plain, shard: 3, minutes: 40, runlimit: 52, limit: 70}
-          - {set: plain, shard: 4, minutes: 40, runlimit: 52, limit: 70}
+          - {set: sweep, shard: 1, minutes: 40, runlimit: 52, limit: 70}
+          - {set: sweep, shard: 2, minutes: 40, runlimit: 52, limit: 70}
     services:
       postgres:
         image: postgres:16-alpine
@@ -85,10 +85,11 @@ jobs:
         env:
           SOAK_SET: ${{ matrix.set }}
           SOAK_MINUTES: ${{ matrix.minutes }}
+          SOAK_SHARD: ${{ matrix.shard }}
         run: |
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
-          exec node tools/linux-soak/soak.mjs "$SOAK_SET" --minutes "$SOAK_MINUTES" \
+          exec node tools/linux-soak/soak.mjs "$SOAK_SET" --minutes "$SOAK_MINUTES" --shard "$SOAK_SHARD" \
             --release "$GITHUB_WORKSPACE/release" --dir "$RUNNER_TEMP/linux-soak" \
             --sysctl-before "$RUNNER_TEMP/linux-soak-sysctl.txt" > "$RUNNER_TEMP/linux-soak-driver.log" 2>&1
       - name: Publish the smoke lines
@@ -145,7 +146,8 @@ jobs:
               exit 1
             fi
           done
-      # GitHub keeps at most 10 notice annotations per step, so the plain lines are published in two steps.
+      # GitHub keeps at most 10 notice annotations per step, so the plain lines are published in two steps and the
+      # sweep lines in three.
       - name: Publish the plain lines 1 to 7
         if: always() && matrix.set == 'plain'
         env:
@@ -196,6 +198,87 @@ jobs:
             if printf '%s\n' "$line" | grep -qE "^${k}=[${chars}]{1,${c}}\$"; then
               if [ "$n" -ge "$PUBLISH_FROM" ] && [ "$n" -le "$PUBLISH_TO" ]; then echo "::notice title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD} ${k}::${line}"; fi
               if [ "$k" = LS_VERDICT ] && [[ "$line" == *PASS_WITH_EARLY_STOP* ]]; then echo "::warning title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD}::passed with early stops, see asday in LS_VERDICT"; fi
+            else
+              echo "::error title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD}::bad ${k} line"
+              exit 1
+            fi
+          done
+      - name: Publish the sweep lines 1 to 9
+        if: always() && matrix.set == 'sweep'
+        env:
+          PUBLISH_SET: sweep
+          PUBLISH_SHARD: ${{ matrix.shard }}
+          PUBLISH_FROM: '1'
+          PUBLISH_TO: '9'
+        run: |
+          f="$RUNNER_TEMP/linux-soak/result.txt"
+          set -- LS_ENV:200 LS_SETUP:300 LS_STAGE:80 LS_COUNT:160 LS_LEAK:240 LS_RATE:160 LS_CASES:240 LS_PROOF:300 LS_STOPMS:160 LS_C01:260 LS_C02:260 LS_C03:260 LS_C04:260 LS_C05:260 LS_C06:260 LS_C07:260 LS_C08:260 LS_C09:260 LS_C10:260 LS_C11:260 LS_C12:260 LS_C13:260 LS_C14:260 LS_C15:260 LS_C16:260 LS_FIRST:700 LS_VERDICT:160 LS_FAULT:900
+          if [ ! -f "$f" ] || [ "$(wc -l < "$f")" -ne "$#" ]; then
+            echo "::error title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD}::no sanitized summary"
+            exit 1
+          fi
+          n=0
+          for kc in "$@"; do
+            n=$((n + 1)); k="${kc%%:*}"; c="${kc##*:}"
+            line=$(sed -n "${n}p" "$f")
+            chars='A-Za-z0-9_.,:-'
+            if [ "$k" = LS_FAULT ]; then chars='A-Za-z0-9_.,:/-'; fi
+            if printf '%s\n' "$line" | grep -qE "^${k}=[${chars}]{1,${c}}\$"; then
+              if [ "$n" -ge "$PUBLISH_FROM" ] && [ "$n" -le "$PUBLISH_TO" ]; then echo "::notice title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD} ${k}::${line}"; fi
+            else
+              echo "::error title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD}::bad ${k} line"
+              exit 1
+            fi
+          done
+      - name: Publish the sweep lines 10 to 19
+        if: always() && matrix.set == 'sweep'
+        env:
+          PUBLISH_SET: sweep
+          PUBLISH_SHARD: ${{ matrix.shard }}
+          PUBLISH_FROM: '10'
+          PUBLISH_TO: '19'
+        run: |
+          f="$RUNNER_TEMP/linux-soak/result.txt"
+          set -- LS_ENV:200 LS_SETUP:300 LS_STAGE:80 LS_COUNT:160 LS_LEAK:240 LS_RATE:160 LS_CASES:240 LS_PROOF:300 LS_STOPMS:160 LS_C01:260 LS_C02:260 LS_C03:260 LS_C04:260 LS_C05:260 LS_C06:260 LS_C07:260 LS_C08:260 LS_C09:260 LS_C10:260 LS_C11:260 LS_C12:260 LS_C13:260 LS_C14:260 LS_C15:260 LS_C16:260 LS_FIRST:700 LS_VERDICT:160 LS_FAULT:900
+          if [ ! -f "$f" ] || [ "$(wc -l < "$f")" -ne "$#" ]; then
+            echo "::error title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD}::no sanitized summary"
+            exit 1
+          fi
+          n=0
+          for kc in "$@"; do
+            n=$((n + 1)); k="${kc%%:*}"; c="${kc##*:}"
+            line=$(sed -n "${n}p" "$f")
+            chars='A-Za-z0-9_.,:-'
+            if [ "$k" = LS_FAULT ]; then chars='A-Za-z0-9_.,:/-'; fi
+            if printf '%s\n' "$line" | grep -qE "^${k}=[${chars}]{1,${c}}\$"; then
+              if [ "$n" -ge "$PUBLISH_FROM" ] && [ "$n" -le "$PUBLISH_TO" ]; then echo "::notice title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD} ${k}::${line}"; fi
+            else
+              echo "::error title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD}::bad ${k} line"
+              exit 1
+            fi
+          done
+      - name: Publish the sweep lines 20 to 28
+        if: always() && matrix.set == 'sweep'
+        env:
+          PUBLISH_SET: sweep
+          PUBLISH_SHARD: ${{ matrix.shard }}
+          PUBLISH_FROM: '20'
+          PUBLISH_TO: '28'
+        run: |
+          f="$RUNNER_TEMP/linux-soak/result.txt"
+          set -- LS_ENV:200 LS_SETUP:300 LS_STAGE:80 LS_COUNT:160 LS_LEAK:240 LS_RATE:160 LS_CASES:240 LS_PROOF:300 LS_STOPMS:160 LS_C01:260 LS_C02:260 LS_C03:260 LS_C04:260 LS_C05:260 LS_C06:260 LS_C07:260 LS_C08:260 LS_C09:260 LS_C10:260 LS_C11:260 LS_C12:260 LS_C13:260 LS_C14:260 LS_C15:260 LS_C16:260 LS_FIRST:700 LS_VERDICT:160 LS_FAULT:900
+          if [ ! -f "$f" ] || [ "$(wc -l < "$f")" -ne "$#" ]; then
+            echo "::error title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD}::no sanitized summary"
+            exit 1
+          fi
+          n=0
+          for kc in "$@"; do
+            n=$((n + 1)); k="${kc%%:*}"; c="${kc##*:}"
+            line=$(sed -n "${n}p" "$f")
+            chars='A-Za-z0-9_.,:-'
+            if [ "$k" = LS_FAULT ]; then chars='A-Za-z0-9_.,:/-'; fi
+            if printf '%s\n' "$line" | grep -qE "^${k}=[${chars}]{1,${c}}\$"; then
+              if [ "$n" -ge "$PUBLISH_FROM" ] && [ "$n" -le "$PUBLISH_TO" ]; then echo "::notice title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD} ${k}::${line}"; fi
             else
               echo "::error title=LINUX_SOAK ${PUBLISH_SET} ${PUBLISH_SHARD}::bad ${k} line"
               exit 1
