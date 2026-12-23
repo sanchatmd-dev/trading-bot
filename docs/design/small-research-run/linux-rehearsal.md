@@ -1,6 +1,6 @@
 # Linux rehearsal of the small research run
 
-Status: **Draft. Nothing here is a permission.** Packages 3 and 4 of the plan. Stages A, B and C are written. Stage A has run on a runner and passed, also with leftovers in the storage folder (2026-12-23). Stage B has run on a runner and passed (2026-12-23). Stage C, in its two parts C1 and C2, has not run on a runner yet. The first block of a cold start took about 27 s of the 30 s limit. Later starts are far faster. So the start test makes its tries before a job is submitted. No server is used.
+Status: **Draft. Nothing here is a permission.** Packages 3 and 4 of the plan. Stages A, B and C are written. Stage A has run on a runner and passed, also with leftovers in the storage folder (2026-12-23). Stage B and both parts of stage C have run on a runner and passed (2026-12-23). The first block of a cold start took about 27 s of the 30 s limit. Later starts are far faster. So the start test makes its tries before a job is submitted. No server is used.
 
 Short names: P2 = the source of release `e579635`, unchanged. Code places are paths in P2. S5 = [checkpoint of 2 October](../../STAGING_STEP5_CHECKPOINT_2026-10-02.md). A **block** is up to 1,000 bars in one Python process. The **start test** runs the first block three times and stores nothing.
 
@@ -183,6 +183,15 @@ The storage folder must lie on a real disk with ext4, because only some file sys
 | S minus C = gain of the cache package on this machine. N minus C is only the upper limit. The October cache used hash-checked files; C uses time-checked files, so C is slightly faster | A direct comparison with the October times: other release, other files, other CPU |
 | If 2 x CPU seconds + 0.5 s is above 3.0 s on the runner: build the cache package now | If it is below 3.0 s: a promise that the server passes |
 | `GAP`, `FIRST`, `MID` and `SLOWEST` of stage B: how soon the job reached its first block after a warm start test, and whether its first block was as fast as the median block | That files stay warm for the same time on the server, which has other load and less free memory |
+| `COLD` of stage C: a job whose first block meets a cold file cache can end `FAILED` with `QUANT_IO_GATE_FAILED` at once, without a new try | How often the cache gets cold between the start test and the first block on the server |
+
+First run of stage C (2026-12-23), all 20 cases as wanted at the first try:
+
+- **Cold cache.** The cache was dropped between the start test and SUBMIT. The first block did not open its gate in time and the job ended `FAILED` after 2.9 s of that block. So the start test must come directly before SUBMIT, and a job that fails this way is over.
+- **Pause.** One bad health answer paused the job for 5.1 s. Job time minus used runtime was 9.3 s, and the job had two attempts. A pause shows in the attempts, not in a large rest.
+- **CANCEL** took 1.0 to 2.0 s with a live worker. Without a worker it gave up after 119 s: the job row was `CANCELLED` and the foundation row stayed `STOPPING`.
+- **Worker stop** inside a block took 0.13 s and left nothing. A **killed worker** left one readiness record and one pending file, and its row went to `STOPPING` with `LEASE_EXPIRED` 28 s after the kill, once a second worker ran. A start test cannot be told to keep these two leftovers.
+- **Reads** of the job facts every 5 s took at most 5 ms and never met a lock.
 
 October, for orientation only: the imports took 990 and 1,060 ms with a cache under the CPU limit, about 1.5 s of CPU without a cache, and the job of the older release took 200.7 s (S5). There is no common measured program, so there is no conversion factor. **The start test on the server decides.**
 
