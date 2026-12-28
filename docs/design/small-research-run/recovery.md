@@ -1,6 +1,6 @@
 # Small research run: recovery
 
-Status: **Draft for the owner. Nothing here is a permission.** Every repair that is named here needs its own decision of the owner.
+Status on 2026-12-28: **Nothing here is a permission.** The server tool is sealed locally and has not run on a server. Every repair that is named here needs its own decision of the owner.
 
 Short names as in [README.md](README.md). QR, QF, SCH = the files of the [request sheet](request-sheet.md). REC = `src/postgres/quant-foundation-recovery.js`. "C8" and other C numbers are paragraphs of the code contract there. Basis: plan section 6 and the independent check of the plan.
 
@@ -8,12 +8,13 @@ Short names as in [README.md](README.md). QR, QF, SCH = the files of the [reques
 
 1. **Never submit a second time.** A lost answer is solved by a read of the same request key (C8).
 2. **Never stop the research worker by hand.** The worker that started a process is the only online part that can close its row. A new worker leaves the row open (QF:146-160).
-3. **If RUN had an effect, ARCHIVE follows.** If the GO message has ended before ARCHIVE, ARCHIVE needs its own GO.
+3. **If RUN had an effect, ARCHIVE follows.** If the GO message has ended before ARCHIVE, ARCHIVE needs its own GO. ARCHIVE may repeat once. RUN is never repeated.
 
 ## 2. Table of cases
 
 | Case | What happens | What we do | Source |
 | --- | --- | --- | --- |
+| The answer of PREP is lost | PREP may still work on the server | The evening ends. Read nothing until 1,325 s after the GO time plus 120 s | tool limits |
 | PREP refuses before it wrote anything | Nothing stays, except used sequence numbers | The message ends. Find the cause. A new evening | plan section 3 |
 | PREP stops after it wrote the start file | The file stays. It changes no service | No ARCHIVE and no own GO for the file. The next PREP accepts it only if the folder holds exactly the sealed files: same names, hash, owner and mode, and no link | plan section 3 |
 | A start-test process is not proven stopped, in PREP or RUN | One 4,096-byte storage record may stay, and perhaps the process | The message ends. The next PREP first proves that no such process is left | plan section 3; `src/quant-research/process-supervisor.js:90, 191-192` |
@@ -29,7 +30,8 @@ Short names as in [README.md](README.md). QR, QF, SCH = the files of the [reques
 | Row stays `STOPPING` | It blocks every job kind of the research program, and the idle check before a later release step. Paper trading goes on | Leave the row. See section 4 | SCH:154-158; `scripts/check-quant-foundation-idle.mjs:15, 23` |
 | Job cancelled or failed | One 4,096-byte storage record may stay | Leave it. It only uses room. See section 3 for the proof | plan section 6 |
 | Owner wants to stop | There is no page button, because the page route is closed (QR:214) | RUN ends by itself. See section 5 | plan section 6 |
-| Receipt lost, or the PC restarts | RUN may still work on the server | Read nothing until 2,445 s (estimate) after the latest start. Then ARCHIVE: it first reads job, worker, processes and storage, then cancels an open job, stops the worker and archives. No extra read step. Never repeat RUN | plan section 6 |
+| Receipt of RUN lost, or the PC restarts during RUN | RUN may still work on the server | Read nothing until 3,785 s after the GO time plus 120 s. Then ARCHIVE: it first reads job, worker, processes and storage, then cancels an open job, stops the worker and archives. No extra read step. Never repeat RUN | plan section 6 |
+| Receipt of ARCHIVE lost | ARCHIVE may still work on the server | Read nothing until 1,795 s after the GO time plus 120 s. Then the second and last attempt | tool limits |
 | Server restarts | The worker does not start by itself | ARCHIVE. An open running row: see section 4 | plan section 6 |
 | Bot no longer READY, or stale | PLAN refuses (C10). During the run the worker ends the job | Stop. The repair of the Bot is a separate round | QF:94-109; plan 4(c) |
 
@@ -62,4 +64,4 @@ The plan says "at the latest 960 s after the submit plus the stop proof". That i
 | PREP finds a problem | 1, on a new evening | the repair time |
 | The start test fails without a file cache | 1, on a new evening, with the cache build first | 2 to 4 days |
 | Not enough storage room | 2: clean-up, then a new evening | at least 24 h; Paper stopped for up to about 20 min |
-| A row stays `STOPPING` | 1: the repair | an own window; Paper services stopped |
+| A row stays `STOPPING` | 1: the repair, on another day | an own window; Paper services stopped |

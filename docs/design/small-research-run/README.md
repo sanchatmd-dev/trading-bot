@@ -1,6 +1,6 @@
 # Small research run: one limited run on the present release, then research off
 
-Status: **Draft for the owner. Nothing here is a permission.** Package 1 of the plan, 2026-12-23. Role: architecture auditor as author, for Root. Code and tests of package 2 exist locally. They are not accepted and not sealed. The server tool of packages 4 to 6 does not exist. Nothing was started on a server, and all owner decisions of section 8 are open.
+Status on 2026-12-28: **Nothing here is a permission.** Package 1 of the plan was written on 2026-12-23. The RW day has passed and is closed. The owner has accepted the decisions of section 8. The server tool is built, tested and sealed locally. It has not run on a server. The evening is not fixed.
 
 This packet describes one small research run on staging (Spot, Paper only). The aim is technical: show that the present release can run one limited research job under its real limits, store a readable result and close research again. The aim is not a good strategy result.
 
@@ -18,8 +18,8 @@ Words: a **step** is one fixed program of one sealed server tool. **PLAN** is th
 
 ## 1. When it can start
 
-1. RW has passed, RWR is done, and no job of any kind is open (plan section 3).
-2. The owner has answered section 8, and a separate GO message exists. This packet does not contain, propose or replace such a message.
+1. RW has passed and RWR is done (met: the RW day is closed). No job of any kind is open (plan section 3).
+2. The owner has fixed the evening (decision 6), and a separate GO message exists. This packet does not contain, propose or replace such a message.
 3. All checks of plan section 5 are green. Any difference means no run.
 
 ## 2. Pass rule
@@ -67,13 +67,13 @@ This storage state is the new reference for later lanes. A later lane with old f
 ### 4.1 Order
 
 1. The tool with all three steps is sealed.
-2. The owner decides about the GO message.
-3. PREP runs PLAN twice, with the planned settings in the process environment only, and gives the contract hash and the storage list. A sealed fill step writes them into RUN. Root checks them and shows the hash in chat.
+2. The owner decides about the GO message. One message covers PREP, RUN and ARCHIVE (decision 5).
+3. PREP runs PLAN twice, with the planned settings in the process environment only, and gives the contract hash and the storage list. A sealed fill step writes them into RUN. Root checks them and shows the hash in chat. The owner answers with one line before RUN. No answer is needed before ARCHIVE. A lost PREP ends the evening.
 4. RUN, part 1: all values equal to PREP; PLAN with the same hash; then the start test, built from the contract of this PLAN. A stop here needs no ARCHIVE. If a start-test process is not proven stopped, the message ends.
 5. RUN, part 2: settings; read them back (right release, stop mode mixed, 90 s stop limit, no automatic restart, research flags 1,1,1,0,0 in the order `QUANT_RESEARCH_ENABLED`, `QUANT_RESEARCH_FOUNDATION_ENABLED`, `QUANT_PROFILE_V2_ENABLED`, `QUANT_PROFILE_V2_ENROLLMENT_ENABLED`, `QUANT_PREFLIGHT_ENABLED`; Python path); worker start, ready line, at least 20 s idle with good health.
 6. RUN, part 3: PLAN again, then SUBMIT. SUBMIT compares the hash in its own transaction.
 7. RUN, part 4: wait, stop with proof, last reads.
-8. ARCHIVE. If RUN had an effect, ARCHIVE follows in every case.
+8. ARCHIVE. If RUN had an effect, ARCHIVE follows in every case. ARCHIVE may repeat once (decision 14). RUN runs once for each message (decision 15).
 
 A step starts only if the step before ended as written. The first refusal without an effect ends the message (plan section 3).
 
@@ -90,16 +90,16 @@ It uses the first 1,000 bars. They are warm-up bars, so no result comes out. No 
 
 | Part | Time |
 | --- | --- |
-| PREP | at most 18 min |
+| PREP | tool limit 1,180 s (about 20 min) |
 | Fill and check | 30 min |
-| RUN | 10 to 40 min |
-| ARCHIVE | 15 min |
-| Owner needs | 2 to 2.5 h, and stays reachable for 80 min from the start of RUN |
+| RUN | 10 to 40 min; tool limit 3,640 s |
+| ARCHIVE | 15 min; tool limit 1,650 s |
+| Owner needs | 2 to 2.5 h, and stays reachable until the ARCHIVE result is judged; the message can take up to 4 h |
 | Processes, search only | 105: 168 s at 1.6 s each, 368 s at 3.5 s each |
 | Processes, all steps (largest) | 216: 346 s at 1.6 s each, 756 s at 3.5 s each |
-| Limits of the tool | step 2,100 s, server program 2,300 s, wait after a lost receipt 2,445 s |
+| Wait after a lost receipt | PREP 1,325 s, RUN 3,785 s, ARCHIVE 1,795 s, each counted from the GO time plus 120 s |
 
-The GO message must stay valid until the latest start of RUN plus 2,445 s plus the limit of ARCHIVE. If it has ended before ARCHIVE, ARCHIVE needs its own GO.
+With W as the start of the window, the GO message is valid from W to W+240 min (decision 14). The last starts are PREP at W+15 min, RUN at W+60 min and ARCHIVE at W+180 min. The proposed W is 19:00 Thai time; the evening itself is open. If the message has ended before ARCHIVE, ARCHIVE needs its own GO.
 
 ## 5. Storage rule
 
@@ -110,7 +110,7 @@ The GO message must stay valid until the latest start of RUN plus 2,445 s plus t
 
 ## 6. Freeze
 
-From the GO until RUN has ended (plan 4(c)):
+From the GO until RUN has ended for the Bot (plan 4(c)), and until ARCHIVE is judged for the server, releases, restarts and the owner PC:
 
 - **This Bot:** no Run, Pause, Stop or Reset (`src/postgres/store.js:255, 282`); no saved risk change; no Paper capital change (`src/postgres/ledger.js:40`); no setup generated, activated or revoked (`src/postgres/pine-bridge-readiness.js:54`); no script connected, disconnected or changed; no change of Bot or owner status.
 - **System:** no new release; no settings change for the page server or a worker; no other research, data, profile or Preflight job.
@@ -131,23 +131,29 @@ The worker repeats these checks during the job (`src/postgres/quant-research-fou
 
 The result can never support a Bot package, because the run of 2 October already searched these dates (plan 4(b)). The job record names the owner, although the tool submitted the job.
 
-## 8. Owner decisions: all open
+## 8. Owner decisions
 
-| # | Question | Recommendation |
+The owner has accepted the recommendations below. Decision 6, the evening, is open. Numbers 11 to 13 are not part of this table. An answer here is not a permission to run.
+
+| # | Question | Accepted answer |
 | --- | --- | --- |
 | 1 | May the checked server tool submit this one job, instead of a click on the page? | Yes. The job record names you as owner. The page submit stays unproven on this release |
 | 2 | Use the old dates, 2026-09-27 17:31 to 2026-10-01 09:00 UTC, that were already searched? | Yes. 0 new days, no unseen test data. The result can never support a Bot package |
 | 3 | Use the Bot of the 2 October run with the same ten inputs? | Yes |
 | 4 | One try only, and no stop button during the run? | Yes. If it fails: stop, find the cause, ask again |
-| 5 | One GO message with three fixed steps, or three messages with a stop between them? | One. The hash does not exist yet when you send it; Root shows it before RUN starts |
-| 6 | Which evening after the RW day? | No recommendation. It needs 2 to 2.5 h (estimate) |
+| 5 | One GO message with three fixed steps, or three messages with a stop between them? | One. The hash does not exist yet when you send it; Root shows it before RUN starts, and you answer with one line |
+| 6 | Which evening after the RW day? | Open. It needs 2 to 2.5 h (estimate) |
 | 7 | Do you accept the freeze of section 6? If the Bot is no longer usable: stop, repair in a separate round | Yes |
 | 8 | May old storage records of the RW day stay, if there is enough room? | Yes |
 | 9 | Build a Python file cache only if the start test fails without it? | Yes. If it fails, one more evening is needed |
 | 10 | Accept that the page submit and the stress and final-test steps may stay unproven? | Yes |
+| 14 | How long is the message valid, and may ARCHIVE repeat? | 4 hours. ARCHIVE may repeat once |
+| 15 | How often may RUN run? | Once for each message |
+| 16 | Does a result with an unclean time count? | Yes. Its time is not used |
+| 17 | What if a row cannot be closed? | It gets its own repair window on another day |
 
 One request that needs no GO: open "Risk manager", then "Readiness report", with this Bot selected, and tell Root what it shows. It takes about 5 minutes, outside a server window, at a time that Root names. The report saves nothing and starts nothing (`src/postgres/pf3-readiness-service.js:9-11`).
 
 ## 9. Not known today
 
-The live state of the server, its health limits, its free room and the state of the Bot. The real block time of this release. Whether the old start file fits this release. The limits in seconds come from the RW tool by way of the plan; package 6 must confirm them.
+The live state of the server, its health limits, its free room and the state of the Bot. The real block time of this release. Whether the old start file fits this release. The limits in seconds are those of the sealed tool. They are upper limits, not times measured on the server.

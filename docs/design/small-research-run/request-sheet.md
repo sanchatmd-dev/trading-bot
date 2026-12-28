@@ -1,6 +1,6 @@
 # Small research run: request sheet and code contract
 
-Status: **Draft for the owner. Nothing here is a permission.** The code and tests of package 2, which is the code contract of section 7, exist locally. They are not accepted and not sealed. The server tool of packages 4 to 6 does not exist. Nothing was started on a server. Values that wait for an owner answer are marked "proposed". Purpose, pass rule and owner decisions: [README.md](README.md). Failure cases: [recovery.md](recovery.md).
+Status on 2026-12-28: **Nothing here is a permission.** The server tool, which includes the code contract of section 7, is built, tested and sealed locally. It has not run on a server. The owner has accepted the decisions that the README lists, except the evening. A value marked "proposed" comes from the plan and no numbered decision names it. Purpose, pass rule and owner decisions: [README.md](README.md). Failure cases: [recovery.md](recovery.md).
 
 Short names: P2 = the source of release `e579635`; code places are paths in P2. Plan = the local plan of 2026-12-23, revision 2.1 (not tracked). S5 = [checkpoint of 2 October](../../STAGING_STEP5_CHECKPOINT_2026-10-02.md). QR = `src/postgres/quant-research.js`. QF = `src/postgres/quant-research-foundation.js`. SCH = `src/postgres/quant-foundation-scheduler.js`. C2 = `src/quant-research/research-contract-v2.js`. CT = `src/quant-research/contract.js`. ML = `scripts/enqueue-quant-profile-diagnostic.mjs`, the model script. PREP, RUN and ARCHIVE are the three steps of the README.
 
@@ -9,8 +9,8 @@ Short names: P2 = the source of release `e579635`; code places are paths in P2. 
 | Value | Content | State and source |
 | --- | --- | --- |
 | Market | BINANCE BTCUSDT Spot, standard 1-minute bars, Paper only | QR:94-95; C2:21-28 |
-| First bar (included) | 2026-09-27 17:31 UTC = `1790530260000` | proposed, plan 4(b), decision 2 |
-| Last bar (included) | 2026-10-01 09:00 UTC = `1790845200000` | proposed, plan 4(b), decision 2 |
+| First bar (included) | 2026-09-27 17:31 UTC = `1790530260000` | decided, plan 4(b), decision 2 |
+| Last bar (included) | 2026-10-01 09:00 UTC = `1790845200000` | decided, plan 4(b), decision 2 |
 | Bars | 5,250, no gap | QR:124, 129 |
 | Warm-up | 3,250 bars, as on 2 October | S5 "Declared run"; allowed 1,250 (5 x 250) to 5,000: QR:110-111 |
 | Split after the warm-up | 1,200 search, 400 validation, 400 last part | 60/20/20 rule: C2:66 |
@@ -19,7 +19,7 @@ Short names: P2 = the source of release `e579635`; code places are paths in P2. 
 | Seed | `20261002`, the seed of 2 October | fixed on 2026-12-22; plan 4(c) says only "fixed seed"; S5 "Declared run" |
 | Deadline | 900 s after the submit | proposed, plan 4(c); largest allowed value: QR:114 |
 | Executor mode | FOUNDATION, contract version `ql3a-research-job-v2` | QR:56-61, 134; C2:12 |
-| Bot and deployment | the Bot and the READY setup of the 2 October run that ended | proposed, plan 4(c), decision 3 |
+| Bot and deployment | the Bot and the READY setup of the 2 October run that ended | decided, plan 4(c), decision 3 |
 
 1. With a warm-up of 3,250 bars, 5,250 bars are the exact minimum, because at least 2,000 bars must follow the warm-up (QR:129). One missing bar is a refusal.
 2. The run of 2 October searched up to 2026-10-01 20:20 UTC (plan 4(b); S5: 3,250 + 2,010 + 670 bars from the same first bar). So these dates use 0 new days and open no unseen test data. The result can never support a Bot package.

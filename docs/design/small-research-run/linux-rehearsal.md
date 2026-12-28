@@ -1,6 +1,6 @@
 # Linux rehearsal of the small research run
 
-Status: **Draft. Nothing here is a permission.** Packages 3 and 4 of the plan. Stages A, B and C are written. Stage A has run on a runner and passed, also with leftovers in the storage folder (2026-12-23). Stage B and both parts of stage C have run on a runner and passed (2026-12-23). The first block of a cold start took about 27 s of the 30 s limit. Later starts are far faster. So the start test makes its tries before a job is submitted. No server is used.
+Status: **Draft. Nothing here is a permission.** Packages 3 and 4 of the plan. Stages A, B and C are written. Stage A has run on a runner and passed, also with leftovers in the storage folder (2026-12-23). Stage B and both parts of stage C have run on a runner and passed (2026-12-23). The first block of a cold start took about 27 s of the 30 s limit. Later starts are far faster. So the start test makes its tries before a job is submitted. No server is used. On 2026-12-28 the server tool is sealed locally; it has not run on a server, and this rehearsal does not cover it.
 
 Short names: P2 = the source of release `e579635`, unchanged. Code places are paths in P2. S5 = [checkpoint of 2 October](../../STAGING_STEP5_CHECKPOINT_2026-10-02.md). A **block** is up to 1,000 bars in one Python process. The **start test** runs the first block three times and stores nothing.
 
