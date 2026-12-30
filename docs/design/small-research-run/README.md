@@ -1,6 +1,6 @@
 # Small research run: one limited run on the present release, then research off
 
-Status on 2026-12-28: **Nothing here is a permission.** Package 1 of the plan was written on 2026-12-23. The RW day has passed and is closed. The owner has accepted the decisions of section 8. The server tool is built, tested and sealed locally. It has not run on a server. The evening is not fixed.
+Status on 2026-12-28: **Nothing here is a permission.** Package 1 of the plan was written on 2026-12-23. The RW day has passed and is closed. The owner has accepted the decisions of section 8. The server tool is built, tested and sealed locally. On 2026-12-30 its first step ran on staging and refused at the check of the Python folder, before any change; the run did not start. A second round of the tool is being built. The next evening is not fixed.
 
 This packet describes one small research run on staging (Spot, Paper only). The aim is technical: show that the present release can run one limited research job under its real limits, store a readable result and close research again. The aim is not a good strategy result.
 
